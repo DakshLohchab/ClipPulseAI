@@ -1,0 +1,6 @@
+{
+  "name": "ClipPulse AI",
+  "description": "Automated YouTube-to-Shorts studio that analyzes long-form videos with Gemini AI, generates high-retention 9:16 vertical clips with animated captions, and schedules or publishes directly to YouTube.",
+  "requestFramePermissions": ["microphone"],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}

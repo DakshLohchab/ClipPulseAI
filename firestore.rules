@@ -1,0 +1,361 @@
+rules_version = '2';
+
+service cloud.firestore {
+  match /databases/{database}/documents {
+    // Global default-deny safety net
+    match /{document=**} {
+      allow read, write: if false;
+    }
+
+    // Core security primitives
+    function isValidId(id) {
+      return id is string && id.size() >= 1 && id.size() <= 128 && id.matches('^[a-zA-Z0-9_\\-]+$');
+    }
+
+    function incoming() {
+      return request.resource.data;
+    }
+
+    function existing() {
+      return resource.data;
+    }
+
+    function isSignedIn() {
+      return request.auth != null;
+    }
+
+    function isVerifiedUser() {
+      return isSignedIn() && request.auth.token.email_verified == true;
+    }
+
+    function isOwner(userId) {
+      return isSignedIn() && request.auth.uid == userId;
+    }
+
+    function isVerifiedOwner(userId) {
+      return isVerifiedUser() && request.auth.uid == userId;
+    }
+
+    function isValidString(val, minLen, maxLen) {
+      return val is string && val.size() >= minLen && val.size() <= maxLen;
+    }
+
+    function isValidStringList(listVal, maxItems) {
+      return listVal is list
+        && listVal.size() <= maxItems
+        && (listVal.size() == 0 || listVal[0] is string);
+    }
+
+    function isValidObjectList(listVal, maxItems) {
+      return listVal is list
+        && listVal.size() <= maxItems
+        && (listVal.size() == 0 || listVal[0] is map);
+    }
+
+    function ownsParentProject(projectId) {
+      return exists(/databases/$(database)/documents/projects/$(projectId))
+        && get(/databases/$(database)/documents/projects/$(projectId)).data.ownerId == request.auth.uid;
+    }
+
+    // Entity validation blueprints (synchronized verbatim with firebase-blueprint.json)
+    function isValidUserProfile(data) {
+      return data.ownerId is string
+        && data.ownerId == request.auth.uid
+        && isValidId(data.ownerId)
+        && isValidString(data.displayName, 1, 120)
+        && isValidString(data.email, 3, 254)
+        && (!('photoUrl' in data) || isValidString(data.photoUrl, 0, 512))
+        && (!('youtubeChannelTitle' in data) || isValidString(data.youtubeChannelTitle, 0, 140))
+        && (!('youtubeChannelId' in data) || isValidString(data.youtubeChannelId, 0, 128))
+        && data.youtubeConnected is bool
+        && data.testMode is bool
+        && data.autoGenerateOnPaste is bool
+        && data.defaultPrivacy in ['public', 'unlisted', 'private']
+        && isValidString(data.preferredPostingTime, 1, 16)
+        && data.defaultCaptionPreset in ['bold-yellow', 'neon-cyan', 'minimal-white', 'viral-karaoke']
+        && isValidString(data.brandVoicePrompt, 0, 1200)
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidVideoProject(data) {
+      return data.ownerId is string
+        && data.ownerId == request.auth.uid
+        && isValidId(data.ownerId)
+        && isValidString(data.youtubeUrl, 1, 512)
+        && isValidString(data.youtubeVideoId, 1, 32)
+        && data.youtubeVideoId.matches('^[a-zA-Z0-9_\\-]+$')
+        && isValidString(data.title, 1, 200)
+        && isValidString(data.channelName, 1, 140)
+        && isValidString(data.thumbnailUrl, 0, 512)
+        && data.durationSeconds is int
+        && data.durationSeconds >= 1
+        && data.durationSeconds <= 86400
+        && data.targetClipCount is int
+        && data.targetClipCount >= 1
+        && data.targetClipCount <= 15
+        && data.targetDurationRange in ['15-30s', '30-45s', '45-60s']
+        && data.nicheTone in ['High-Energy', 'Educational', 'Storytelling', 'Comedy', 'Podcast']
+        && data.publishMode in ['review_queue', 'auto_publish']
+        && data.status in ['analyzing', 'clips_ready', 'scheduled', 'published', 'failed']
+        && data.clipsCount is int
+        && data.clipsCount >= 0
+        && data.clipsCount <= 30
+        && data.avgViralityScore is number
+        && data.avgViralityScore >= 0
+        && data.avgViralityScore <= 100
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidGeneratedClip(data) {
+      return data.ownerId is string
+        && data.ownerId == request.auth.uid
+        && isValidId(data.ownerId)
+        && data.projectId is string
+        && isValidId(data.projectId)
+        && isValidString(data.title, 1, 120)
+        && isValidString(data.description, 0, 2000)
+        && isValidStringList(data.hashtags, 15)
+        && data.hashtags.size() <= 15
+        && data.startTime is number
+        && data.startTime >= 0
+        && data.endTime is number
+        && data.endTime > data.startTime
+        && isValidString(data.startFormatted, 1, 16)
+        && isValidString(data.endFormatted, 1, 16)
+        && data.viralityScore is number
+        && data.viralityScore >= 0
+        && data.viralityScore <= 100
+        && data.hookStrength is number
+        && data.hookStrength >= 0
+        && data.hookStrength <= 100
+        && data.pacingEnergy is number
+        && data.pacingEnergy >= 0
+        && data.pacingEnergy <= 100
+        && data.emotionalPeak is number
+        && data.emotionalPeak >= 0
+        && data.emotionalPeak <= 100
+        && data.replayValue is number
+        && data.replayValue >= 0
+        && data.replayValue <= 100
+        && isValidString(data.aiReasoning, 0, 1000)
+        && isValidString(data.hookOverlay, 0, 120)
+        && data.captionStyle in ['bold-yellow', 'neon-cyan', 'minimal-white', 'viral-karaoke']
+        && data.captionFontSize is number
+        && data.captionFontSize >= 12
+        && data.captionFontSize <= 64
+        && data.captionYPosition is number
+        && data.captionYPosition >= 10
+        && data.captionYPosition <= 90
+        && isValidObjectList(data.captions, 120)
+        && data.captions.size() <= 120
+        && isValidObjectList(data.editingCues, 20)
+        && data.editingCues.size() <= 20
+        && data.status in ['draft', 'ready', 'scheduled', 'published']
+        && data.privacyStatus in ['public', 'unlisted', 'private']
+        && (!('scheduledFor' in data) || isValidString(data.scheduledFor, 0, 64))
+        && (!('youtubeShortId' in data) || isValidString(data.youtubeShortId, 0, 64))
+        && data.sandboxMode is bool
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidScheduledPost(data) {
+      return data.ownerId is string
+        && data.ownerId == request.auth.uid
+        && isValidId(data.ownerId)
+        && data.projectId is string
+        && isValidId(data.projectId)
+        && data.clipId is string
+        && isValidId(data.clipId)
+        && isValidString(data.title, 1, 120)
+        && isValidString(data.description, 0, 2000)
+        && isValidStringList(data.hashtags, 15)
+        && data.hashtags.size() <= 15
+        && isValidString(data.thumbnailUrl, 0, 512)
+        && data.privacyStatus in ['public', 'unlisted', 'private']
+        && isValidString(data.scheduledFor, 1, 64)
+        && data.status in ['scheduled', 'publishing', 'published', 'failed']
+        && data.publishMode in ['youtube', 'sandbox']
+        && (!('youtubeVideoId' in data) || isValidString(data.youtubeVideoId, 0, 64))
+        && isValidString(data.apiRequestLog, 0, 4000)
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    // 1. User Profiles (Strict PII Isolation — Owner Only)
+    match /users/{userId} {
+      allow get: if isValidId(userId) && isOwner(userId);
+      allow list: if false;
+      allow create: if isVerifiedOwner(userId)
+        && isValidId(userId)
+        && isValidUserProfile(incoming())
+        && incoming().keys().hasAll([
+          'ownerId', 'displayName', 'email', 'youtubeConnected', 'testMode',
+          'autoGenerateOnPaste', 'defaultPrivacy', 'preferredPostingTime',
+          'defaultCaptionPreset', 'brandVoicePrompt', 'createdAt', 'updatedAt'
+        ])
+        && incoming().keys().hasOnly([
+          'ownerId', 'displayName', 'email', 'photoUrl', 'youtubeChannelTitle',
+          'youtubeChannelId', 'youtubeConnected', 'testMode', 'autoGenerateOnPaste',
+          'defaultPrivacy', 'preferredPostingTime', 'defaultCaptionPreset',
+          'brandVoicePrompt', 'createdAt', 'updatedAt'
+        ])
+        && incoming().createdAt == request.time
+        && incoming().updatedAt == request.time;
+      allow update: if isValidUserProfile(incoming())
+        && isVerifiedOwner(userId)
+        && isValidId(userId)
+        && incoming().ownerId == existing().ownerId
+        && incoming().createdAt == existing().createdAt
+        && incoming().updatedAt == request.time
+        && (
+          incoming().diff(existing()).affectedKeys().hasOnly([
+            'displayName', 'photoUrl', 'youtubeChannelTitle', 'youtubeChannelId',
+            'youtubeConnected', 'testMode', 'autoGenerateOnPaste', 'defaultPrivacy',
+            'preferredPostingTime', 'defaultCaptionPreset', 'brandVoicePrompt', 'updatedAt'
+          ])
+        );
+      allow delete: if isVerifiedOwner(userId) && isValidId(userId);
+    }
+
+    // 2. Video Projects (Owner-scoped)
+    match /projects/{projectId} {
+      allow get: if isSignedIn() && isValidId(projectId) && existing().ownerId == request.auth.uid;
+      allow list: if isSignedIn() && existing().ownerId == request.auth.uid;
+      allow create: if isVerifiedUser()
+        && isValidId(projectId)
+        && isValidVideoProject(incoming())
+        && incoming().keys().hasAll([
+          'ownerId', 'youtubeUrl', 'youtubeVideoId', 'title', 'channelName',
+          'thumbnailUrl', 'durationSeconds', 'targetClipCount', 'targetDurationRange',
+          'nicheTone', 'publishMode', 'status', 'clipsCount', 'avgViralityScore',
+          'createdAt', 'updatedAt'
+        ])
+        && incoming().keys().hasOnly([
+          'ownerId', 'youtubeUrl', 'youtubeVideoId', 'title', 'channelName',
+          'thumbnailUrl', 'durationSeconds', 'targetClipCount', 'targetDurationRange',
+          'nicheTone', 'publishMode', 'status', 'clipsCount', 'avgViralityScore',
+          'createdAt', 'updatedAt'
+        ])
+        && incoming().createdAt == request.time
+        && incoming().updatedAt == request.time;
+      allow update: if isValidVideoProject(incoming())
+        && isVerifiedUser()
+        && isValidId(projectId)
+        && existing().ownerId == request.auth.uid
+        && incoming().ownerId == existing().ownerId
+        && incoming().createdAt == existing().createdAt
+        && incoming().updatedAt == request.time
+        && (
+          incoming().diff(existing()).affectedKeys().hasOnly([
+            'title', 'channelName', 'thumbnailUrl', 'durationSeconds',
+            'status', 'clipsCount', 'avgViralityScore', 'publishMode', 'updatedAt'
+          ])
+        );
+      allow delete: if isVerifiedUser() && isValidId(projectId) && existing().ownerId == request.auth.uid;
+
+      // 3. Generated Clips Subcollection (Master Gate checks parent project ownership)
+      match /clips/{clipId} {
+        allow get: if isSignedIn()
+          && isValidId(projectId)
+          && isValidId(clipId)
+          && existing().ownerId == request.auth.uid
+          && ownsParentProject(projectId);
+        allow list: if isSignedIn()
+          && isValidId(projectId)
+          && existing().ownerId == request.auth.uid
+          && ownsParentProject(projectId);
+        allow create: if isVerifiedUser()
+          && isValidId(projectId)
+          && isValidId(clipId)
+          && isValidGeneratedClip(incoming())
+          && incoming().projectId == projectId
+          && incoming().keys().hasAll([
+            'ownerId', 'projectId', 'title', 'description', 'hashtags',
+            'startTime', 'endTime', 'startFormatted', 'endFormatted',
+            'viralityScore', 'hookStrength', 'pacingEnergy', 'emotionalPeak',
+            'replayValue', 'aiReasoning', 'hookOverlay', 'captionStyle',
+            'captionFontSize', 'captionYPosition', 'captions', 'editingCues',
+            'status', 'privacyStatus', 'sandboxMode', 'createdAt', 'updatedAt'
+          ])
+          && incoming().keys().hasOnly([
+            'ownerId', 'projectId', 'title', 'description', 'hashtags',
+            'startTime', 'endTime', 'startFormatted', 'endFormatted',
+            'viralityScore', 'hookStrength', 'pacingEnergy', 'emotionalPeak',
+            'replayValue', 'aiReasoning', 'hookOverlay', 'captionStyle',
+            'captionFontSize', 'captionYPosition', 'captions', 'editingCues',
+            'status', 'privacyStatus', 'scheduledFor', 'youtubeShortId',
+            'sandboxMode', 'createdAt', 'updatedAt'
+          ])
+          && incoming().createdAt == request.time
+          && incoming().updatedAt == request.time
+          && ownsParentProject(projectId);
+        allow update: if isValidGeneratedClip(incoming())
+          && isVerifiedUser()
+          && isValidId(projectId)
+          && isValidId(clipId)
+          && existing().ownerId == request.auth.uid
+          && incoming().ownerId == existing().ownerId
+          && incoming().projectId == existing().projectId
+          && incoming().createdAt == existing().createdAt
+          && incoming().updatedAt == request.time
+          && ownsParentProject(projectId)
+          && (
+            incoming().diff(existing()).affectedKeys().hasOnly([
+              'title', 'description', 'hashtags', 'startTime', 'endTime',
+              'startFormatted', 'endFormatted', 'hookOverlay', 'captionStyle',
+              'captionFontSize', 'captionYPosition', 'captions', 'editingCues',
+              'status', 'privacyStatus', 'scheduledFor', 'youtubeShortId',
+              'sandboxMode', 'updatedAt'
+            ])
+          );
+        allow delete: if isVerifiedUser()
+          && isValidId(projectId)
+          && isValidId(clipId)
+          && existing().ownerId == request.auth.uid
+          && ownsParentProject(projectId);
+      }
+    }
+
+    // 4. Scheduled Posts Queue (Owner-scoped with terminal state lock)
+    match /scheduledPosts/{postId} {
+      allow get: if isSignedIn() && isValidId(postId) && existing().ownerId == request.auth.uid;
+      allow list: if isSignedIn() && existing().ownerId == request.auth.uid;
+      allow create: if isVerifiedUser()
+        && isValidId(postId)
+        && isValidScheduledPost(incoming())
+        && incoming().keys().hasAll([
+          'ownerId', 'projectId', 'clipId', 'title', 'description', 'hashtags',
+          'thumbnailUrl', 'privacyStatus', 'scheduledFor', 'status',
+          'publishMode', 'apiRequestLog', 'createdAt', 'updatedAt'
+        ])
+        && incoming().keys().hasOnly([
+          'ownerId', 'projectId', 'clipId', 'title', 'description', 'hashtags',
+          'thumbnailUrl', 'privacyStatus', 'scheduledFor', 'status',
+          'publishMode', 'youtubeVideoId', 'apiRequestLog', 'createdAt', 'updatedAt'
+        ])
+        && incoming().createdAt == request.time
+        && incoming().updatedAt == request.time
+        && ownsParentProject(incoming().projectId);
+      allow update: if isValidScheduledPost(incoming())
+        && isVerifiedUser()
+        && isValidId(postId)
+        && existing().ownerId == request.auth.uid
+        && existing().status != 'published'
+        && incoming().ownerId == existing().ownerId
+        && incoming().projectId == existing().projectId
+        && incoming().clipId == existing().clipId
+        && incoming().createdAt == existing().createdAt
+        && incoming().updatedAt == request.time
+        && (
+          incoming().diff(existing()).affectedKeys().hasOnly([
+            'title', 'description', 'hashtags', 'privacyStatus', 'scheduledFor',
+            'status', 'publishMode', 'youtubeVideoId', 'apiRequestLog', 'updatedAt'
+          ])
+        );
+      allow delete: if isVerifiedUser() && isValidId(postId) && existing().ownerId == request.auth.uid;
+    }
+  }
+}

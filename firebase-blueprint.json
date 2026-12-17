@@ -1,0 +1,212 @@
+{
+  "entities": {
+    "UserProfile": {
+      "title": "UserProfile",
+      "description": "Authenticated creator profile, connected YouTube channel metadata, and default automation rules.",
+      "type": "object",
+      "properties": {
+        "ownerId": { "type": "string", "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "displayName": { "type": "string", "maxLength": 120 },
+        "email": { "type": "string", "format": "email", "maxLength": 254 },
+        "photoUrl": { "type": "string", "maxLength": 512 },
+        "youtubeChannelTitle": { "type": "string", "maxLength": 140 },
+        "youtubeChannelId": { "type": "string", "maxLength": 128 },
+        "youtubeConnected": { "type": "boolean" },
+        "testMode": { "type": "boolean" },
+        "autoGenerateOnPaste": { "type": "boolean" },
+        "defaultPrivacy": { "type": "string", "enum": ["public", "unlisted", "private"] },
+        "preferredPostingTime": { "type": "string", "maxLength": 16 },
+        "defaultCaptionPreset": {
+          "type": "string",
+          "enum": ["bold-yellow", "neon-cyan", "minimal-white", "viral-karaoke"]
+        },
+        "brandVoicePrompt": { "type": "string", "maxLength": 1200 },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": [
+        "ownerId",
+        "displayName",
+        "email",
+        "youtubeConnected",
+        "testMode",
+        "autoGenerateOnPaste",
+        "defaultPrivacy",
+        "preferredPostingTime",
+        "defaultCaptionPreset",
+        "brandVoicePrompt",
+        "createdAt",
+        "updatedAt"
+      ]
+    },
+    "VideoProject": {
+      "title": "VideoProject",
+      "description": "Long-form YouTube video project analyzed by Gemini for viral Shorts extraction.",
+      "type": "object",
+      "properties": {
+        "ownerId": { "type": "string", "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "youtubeUrl": { "type": "string", "maxLength": 512 },
+        "youtubeVideoId": { "type": "string", "maxLength": 32, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "title": { "type": "string", "maxLength": 200 },
+        "channelName": { "type": "string", "maxLength": 140 },
+        "thumbnailUrl": { "type": "string", "maxLength": 512 },
+        "durationSeconds": { "type": "integer" },
+        "targetClipCount": { "type": "integer" },
+        "targetDurationRange": { "type": "string", "enum": ["15-30s", "30-45s", "45-60s"] },
+        "nicheTone": {
+          "type": "string",
+          "enum": ["High-Energy", "Educational", "Storytelling", "Comedy", "Podcast"]
+        },
+        "publishMode": { "type": "string", "enum": ["review_queue", "auto_publish"] },
+        "status": {
+          "type": "string",
+          "enum": ["analyzing", "clips_ready", "scheduled", "published", "failed"]
+        },
+        "clipsCount": { "type": "integer" },
+        "avgViralityScore": { "type": "number" },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": [
+        "ownerId",
+        "youtubeUrl",
+        "youtubeVideoId",
+        "title",
+        "channelName",
+        "thumbnailUrl",
+        "durationSeconds",
+        "targetClipCount",
+        "targetDurationRange",
+        "nicheTone",
+        "publishMode",
+        "status",
+        "clipsCount",
+        "avgViralityScore",
+        "createdAt",
+        "updatedAt"
+      ]
+    },
+    "GeneratedClip": {
+      "title": "GeneratedClip",
+      "description": "Extracted 9:16 vertical Short clip with virality scores, hook overlay, editing cues, and timed captions.",
+      "type": "object",
+      "properties": {
+        "ownerId": { "type": "string", "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "projectId": { "type": "string", "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "title": { "type": "string", "maxLength": 120 },
+        "description": { "type": "string", "maxLength": 2000 },
+        "hashtags": { "type": "array" },
+        "startTime": { "type": "number" },
+        "endTime": { "type": "number" },
+        "startFormatted": { "type": "string", "maxLength": 16 },
+        "endFormatted": { "type": "string", "maxLength": 16 },
+        "viralityScore": { "type": "number" },
+        "hookStrength": { "type": "number" },
+        "pacingEnergy": { "type": "number" },
+        "emotionalPeak": { "type": "number" },
+        "replayValue": { "type": "number" },
+        "aiReasoning": { "type": "string", "maxLength": 1000 },
+        "hookOverlay": { "type": "string", "maxLength": 120 },
+        "captionStyle": {
+          "type": "string",
+          "enum": ["bold-yellow", "neon-cyan", "minimal-white", "viral-karaoke"]
+        },
+        "captionFontSize": { "type": "number" },
+        "captionYPosition": { "type": "number" },
+        "captions": { "type": "array" },
+        "editingCues": { "type": "array" },
+        "status": { "type": "string", "enum": ["draft", "ready", "scheduled", "published"] },
+        "privacyStatus": { "type": "string", "enum": ["public", "unlisted", "private"] },
+        "scheduledFor": { "type": "string", "maxLength": 64 },
+        "youtubeShortId": { "type": "string", "maxLength": 64 },
+        "sandboxMode": { "type": "boolean" },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": [
+        "ownerId",
+        "projectId",
+        "title",
+        "description",
+        "hashtags",
+        "startTime",
+        "endTime",
+        "startFormatted",
+        "endFormatted",
+        "viralityScore",
+        "hookStrength",
+        "pacingEnergy",
+        "emotionalPeak",
+        "replayValue",
+        "aiReasoning",
+        "hookOverlay",
+        "captionStyle",
+        "captionFontSize",
+        "captionYPosition",
+        "captions",
+        "editingCues",
+        "status",
+        "privacyStatus",
+        "sandboxMode",
+        "createdAt",
+        "updatedAt"
+      ]
+    },
+    "ScheduledPost": {
+      "title": "ScheduledPost",
+      "description": "Publishing queue entry for immediate or scheduled YouTube Shorts uploads.",
+      "type": "object",
+      "properties": {
+        "ownerId": { "type": "string", "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "projectId": { "type": "string", "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "clipId": { "type": "string", "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "title": { "type": "string", "maxLength": 120 },
+        "description": { "type": "string", "maxLength": 2000 },
+        "hashtags": { "type": "array" },
+        "thumbnailUrl": { "type": "string", "maxLength": 512 },
+        "privacyStatus": { "type": "string", "enum": ["public", "unlisted", "private"] },
+        "scheduledFor": { "type": "string", "maxLength": 64 },
+        "status": { "type": "string", "enum": ["scheduled", "publishing", "published", "failed"] },
+        "publishMode": { "type": "string", "enum": ["youtube", "sandbox"] },
+        "youtubeVideoId": { "type": "string", "maxLength": 64 },
+        "apiRequestLog": { "type": "string", "maxLength": 4000 },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": [
+        "ownerId",
+        "projectId",
+        "clipId",
+        "title",
+        "description",
+        "hashtags",
+        "thumbnailUrl",
+        "privacyStatus",
+        "scheduledFor",
+        "status",
+        "publishMode",
+        "apiRequestLog",
+        "createdAt",
+        "updatedAt"
+      ]
+    }
+  },
+  "firestore": {
+    "/users/{userId}": {
+      "schema": { "$ref": "#/entities/UserProfile" },
+      "description": "Owner-only creator profile, YouTube connection metadata, and default automation settings."
+    },
+    "/projects/{projectId}": {
+      "schema": { "$ref": "#/entities/VideoProject" },
+      "description": "Long-form YouTube video projects owned by a creator."
+    },
+    "/projects/{projectId}/clips/{clipId}": {
+      "schema": { "$ref": "#/entities/GeneratedClip" },
+      "description": "Generated 9:16 vertical Shorts clips nested under their parent video project."
+    },
+    "/scheduledPosts/{postId}": {
+      "schema": { "$ref": "#/entities/ScheduledPost" },
+      "description": "Scheduled and published YouTube Shorts queue records owned by a creator."
+    }
+  }
+}
