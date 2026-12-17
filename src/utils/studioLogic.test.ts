@@ -370,25 +370,21 @@ test('extractClipObjectsFromModelText parses standard, fenced, alternate-key, an
   assert.deepEqual(extractClipObjectsFromModelText(''), []);
 });
 
-test('buildYouTubeClipStreamUrl validates videoId and clamps timestamp segment bounds', async () => {
-  const { buildYouTubeClipStreamUrl } = await import('./studioLogic');
+test('source validation checks the end of the last enabled cut at its actual timestamp', async () => {
+  const { buildDefaultCutList, sourceRangeError } = await import('./studioLogic');
+  const cuts = buildDefaultCutList({ id: 'demo', startTime: 90, endTime: 120 });
+  assert.equal(sourceRangeError(120, 90, cuts), null);
+  assert.match(sourceRangeError(30, 90, cuts)!, /too short/);
+  assert.match(sourceRangeError(NaN, 90, cuts)!, /duration/);
+  cuts[2].enabled = false;
+  assert.equal(sourceRangeError(112, 90, cuts), null);
+  assert.match(sourceRangeError(120, 90, [])!, /Enable/);
+});
 
-  assert.equal(
-    buildYouTubeClipStreamUrl('dQw4w9WgXcQ', 24.4, 56.2),
-    '/api/youtube/clip-video?videoId=dQw4w9WgXcQ&start=24&duration=33'
-  );
-  // Clamps very short/long durations safely
-  assert.equal(
-    buildYouTubeClipStreamUrl('M7lc1UVf-VE', -5, 1),
-    '/api/youtube/clip-video?videoId=M7lc1UVf-VE&start=0&duration=4'
-  );
-  assert.equal(
-    buildYouTubeClipStreamUrl('M7lc1UVf-VE', 10, 400),
-    '/api/youtube/clip-video?videoId=M7lc1UVf-VE&start=10&duration=68'
-  );
-  // Rejects invalid / SSRF video IDs
-  assert.equal(buildYouTubeClipStreamUrl('../etc/passwd', 0, 30), null);
-  assert.equal(buildYouTubeClipStreamUrl('', 0, 30), null);
+test('schedule input preserves the local time when converted back to UTC', async () => {
+  const { localScheduleInput } = await import('./studioLogic');
+  const date = new Date('2026-12-17T10:00:00Z');
+  assert.equal(new Date(localScheduleInput(date)).getTime(), date.getTime());
 });
 
 test('normalizeUploadVideoMimeType and hasYouTubeUploadScope validate YouTube upload prerequisites', async () => {
@@ -516,4 +512,3 @@ test('computeCropRect honors focalY and getInterpolatedSpotlightAtTime smoothly 
   assert.equal(duringRight.focalY, 42);
   assert.equal(duringRight.zoom, 1.15);
 });
-

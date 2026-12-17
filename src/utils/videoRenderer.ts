@@ -1,7 +1,8 @@
 import type { GeneratedClip, VideoProject } from '../types/studio';
 import {
   buildDefaultCutList,
-  buildYouTubeClipStreamUrl,
+  SOURCE_REQUIRED,
+  sourceRangeError,
   computeCropRect,
   computeDuckingGain,
   computeEffectiveCutDuration,
@@ -15,7 +16,6 @@ import { transcodeVideoToMp4 } from './googleApiClient';
 
 export interface RenderedShortVideo {
   blob: Blob;
-  base64: string;
   mimeType: string;
   durationSec: number;
   sourceKind: 'real-mp4';
@@ -128,19 +128,6 @@ export async function extractVideoSampleFrames(
   }
 }
 
-async function blobToBase64(blob: Blob): Promise<string> {
-  return new Promise((resolve, reject) => {
-    const reader = new FileReader();
-    reader.onloadend = () => {
-      const result = typeof reader.result === 'string' ? reader.result : '';
-      const commaIdx = result.indexOf(',');
-      resolve(commaIdx >= 0 ? result.slice(commaIdx + 1) : result);
-    };
-    reader.onerror = () => reject(new Error('Failed to encode rendered video.'));
-    reader.readAsDataURL(blob);
-  });
-}
-
 function pickRecorderMimeType(): { mimeCandidate: string; baseMime: string } {
   const mimeCandidate = MediaRecorder.isTypeSupported('video/webm;codecs=vp8,opus')
     ? 'video/webm;codecs=vp8,opus'
@@ -187,7 +174,7 @@ function wrapTextLines(
 
 /**
  * Renders a broadcast-grade, monetizable 9:16 vertical Short (MP4) exclusively from
- * real video footage (server-extracted YouTube clip MP4 or loaded local / Google Drive MP4)
+ * real video footage (local or Google Drive video)
  * with Gemini AI Speaker Spotlight crop, multi-cut zooms, Color LUT, karaoke captions,
  * and auto-ducked background music. Never substitutes synthetic Studio Canvas cards.
  */
@@ -231,7 +218,7 @@ export async function renderVerticalShortVideo(params: {
   const outroCta = (clip.outroCta || `Follow @${creatorHandle} for Part 2`).trim();
 
   let activeVideoEl: HTMLVideoElement | null = null;
-  let videoStartsAtZero = Boolean(params.videoStartsAtClipStart);
+  const videoStartsAtZero = Boolean(params.videoStartsAtClipStart);
   let ownedVideoEl: HTMLVideoElement | null = null;
 
   const sourceVideoSrc =
@@ -264,78 +251,24 @@ export async function renderVerticalShortVideo(params: {
         activeVideoEl = cloneVid;
         ownedVideoEl = cloneVid;
       }
-    } catch {
-      if (uploadedVideoEl && uploadedVideoEl.readyState >= 2 && uploadedVideoEl.videoWidth > 0) {
-        activeVideoEl = uploadedVideoEl;
-      }
-    }
-  } else if (
-    uploadedVideoEl &&
-    params.hasUploadedVideo !== false &&
-    uploadedVideoEl.readyState >= 2 &&
-    uploadedVideoEl.videoWidth > 0
-  ) {
-    activeVideoEl = uploadedVideoEl;
-  }
-
-  let extractionFailureReason = '';
-  if (!activeVideoEl && project?.youtubeVideoId) {
-    const streamUrl = buildYouTubeClipStreamUrl(
-      project.youtubeVideoId,
-      clip.startTime || 0,
-      clip.endTime || (clip.startTime || 0) + 30
-    );
-    if (streamUrl) {
-      onProgress?.('Extracting trimmed HD clip from YouTube...');
-      try {
-        const probeCtrl = new AbortController();
-        const probeTimer = window.setTimeout(() => probeCtrl.abort(), 24000);
-        const statusUrl = streamUrl.replace('/api/youtube/clip-video', '/api/youtube/clip-status');
-        const statusRes = await fetch(statusUrl, { signal: probeCtrl.signal });
-        window.clearTimeout(probeTimer);
-        const statusData = (await statusRes.json().catch(() => null)) as {
-          available?: boolean;
-          reason?: string;
-        } | null;
-
-        if (statusRes.ok && statusData?.available) {
-          const tempVid = document.createElement('video');
-          tempVid.playsInline = true;
-          tempVid.preload = 'auto';
-          tempVid.muted = false;
-          tempVid.crossOrigin = 'anonymous';
-          tempVid.src = streamUrl;
-          await new Promise<void>((resolve, reject) => {
-            const timer = window.setTimeout(() => reject(new Error('Clip video stream load timed out.')), 12000);
-            tempVid.onloadeddata = () => {
-              window.clearTimeout(timer);
-              resolve();
-            };
-            tempVid.onerror = () => {
-              window.clearTimeout(timer);
-              reject(new Error('Clip video stream failed to decode.'));
-            };
-            tempVid.load();
-          });
-          if (tempVid.videoWidth > 0 && tempVid.readyState >= 2) {
-            activeVideoEl = tempVid;
-            ownedVideoEl = tempVid;
-            videoStartsAtZero = true;
-          }
-        } else if (statusData?.reason) {
-          extractionFailureReason = statusData.reason;
-        }
-      } catch (err) {
-        extractionFailureReason = err instanceof Error ? err.message : '';
-      }
+    } catch (error) {
+      throw new RealVideoRequiredError(
+        error instanceof Error && error.message.includes('timed out')
+          ? 'Source video loading timed out. Reattach the original file and retry.'
+          : 'Cannot decode the attached video. Reattach the original as an H.264 MP4.'
+      );
     }
   }
 
   if (!activeVideoEl || activeVideoEl.readyState < 2 || activeVideoEl.videoWidth <= 0) {
-    const detail = extractionFailureReason ? ` (${extractionFailureReason})` : '';
-    throw new RealVideoRequiredError(
-      `Direct server YouTube MP4 extraction is blocked for this video link${detail}. Load the raw MP4 from your device or Google Drive so your real 9:16 Gemini-cropped clip can be rendered and uploaded.`
-    );
+    throw new RealVideoRequiredError(sourceVideoSrc ? 'The file has no decodable video track.' : SOURCE_REQUIRED);
+  }
+  const baseOffset = videoStartsAtZero ? 0 : clip.startTime || 0;
+  const rangeError = sourceRangeError(activeVideoEl.duration, baseOffset, cuts);
+  if (rangeError) {
+    activeVideoEl.removeAttribute('src');
+    activeVideoEl.load();
+    throw new RealVideoRequiredError(rangeError);
   }
 
   const canvas = document.createElement('canvas');
@@ -346,7 +279,7 @@ export async function renderVerticalShortVideo(params: {
     throw new Error('Canvas 2D context is unavailable in this browser.');
   }
 
-  const renderDurationSec = Math.min(params.maxDurationSec ?? 15, Math.max(4, effectiveDur));
+  const renderDurationSec = Math.min(params.maxDurationSec ?? effectiveDur, effectiveDur);
 
   const { mimeCandidate, baseMime } = pickRecorderMimeType();
   const fps = 24;
@@ -723,11 +656,6 @@ export async function renderVerticalShortVideo(params: {
 
   try {
     // Smooth real-time playback so real MP4 footage + real audio stay in crisp lip-sync
-    const vidDur = Number.isFinite(activeVideoEl.duration) ? activeVideoEl.duration : 0;
-    const baseOffset =
-      videoStartsAtZero || (vidDur > 0 && vidDur <= (clip.startTime || 0) + 2)
-        ? 0
-        : clip.startTime || 0;
     const firstCut = getActiveCutAtTime(cuts, 0);
     const startTarget = baseOffset + firstCut.sourceOffsetSec;
     const maxDur =
@@ -737,7 +665,9 @@ export async function renderVerticalShortVideo(params: {
     activeVideoEl.currentTime = Math.max(0, Math.min(maxDur, startTarget));
     activeVideoEl.playbackRate = clip.copyrightAudioMode === 'tempo-shift' ? 1.04 : 1.0;
     if (!capturedRealAudio) activeVideoEl.muted = true;
-    await activeVideoEl.play().catch(() => {});
+    await activeVideoEl.play().catch(() => {
+      throw new Error('Playback failed. Check the original file and allow video playback before retrying.');
+    });
 
     const loopStart = Date.now();
     let lastReportedSec = -1;
@@ -832,10 +762,8 @@ export async function renderVerticalShortVideo(params: {
     ? { blob: rawBlob, mimeType: baseMime }
     : await transcodeVideoToMp4(rawBlob, onProgress);
 
-  const base64 = await blobToBase64(finalVideo.blob);
   return {
     blob: finalVideo.blob,
-    base64,
     mimeType: finalVideo.mimeType,
     durationSec: renderDurationSec,
     sourceKind: 'real-mp4',

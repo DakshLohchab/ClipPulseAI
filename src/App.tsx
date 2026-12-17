@@ -1,4 +1,4 @@
-import React, { useEffect, useState } from 'react';
+import React, { useEffect, useRef, useState } from 'react';
 import type { User } from 'firebase/auth';
 import {
   AlertTriangle,
@@ -155,10 +155,6 @@ export default function App() {
   const [driveToken, setDriveToken] = useState<string | null>(null);
   const [youtubeToken, setYoutubeToken] = useState<string | null>(() => getCachedYouTubeToken());
   const [driveRefreshNonce, setDriveRefreshNonce] = useState(0);
-  const [studioLoadedVideo, setStudioLoadedVideo] = useState<{
-    url: string;
-    fileName: string;
-  } | null>(null);
   const [projectSourceVideos, setProjectSourceVideos] = useState<
     Record<string, { url: string; fileName: string }>
   >({});
@@ -169,8 +165,19 @@ export default function App() {
       ...prev,
       [projectId]: { url, fileName },
     }));
-    setStudioLoadedVideo({ url, fileName });
   };
+
+  // Each project owns its attachment for this tab. Replacing B must not invalidate A.
+  const sourceRefs = useRef(projectSourceVideos);
+  useEffect(() => {
+    for (const [id, old] of Object.entries(sourceRefs.current)) {
+      if (projectSourceVideos[id]?.url !== old.url) URL.revokeObjectURL(old.url);
+    }
+    sourceRefs.current = projectSourceVideos;
+  }, [projectSourceVideos]);
+  useEffect(() => () => {
+    for (const source of Object.values(sourceRefs.current)) URL.revokeObjectURL(source.url);
+  }, []);
   const [confirmDialog, setConfirmDialog] = useState<ConfirmDialogState | null>(null);
   const [isConfirmRunning, setIsConfirmRunning] = useState(false);
   const [globalNotice, setGlobalNotice] = useState<string | null>(null);
@@ -418,6 +425,7 @@ export default function App() {
   };
 
   const handleSignOut = async () => {
+    setProjectSourceVideos({});
     if (firebaseUser) {
       await logoutUser();
     }
@@ -429,6 +437,7 @@ export default function App() {
 
   // Animated 5-step AI Clip Discovery Pipeline
   const handleGenerateFromUrl = async (params: {
+    sourceFile?: File;
     url: string;
     targetClipCount: number;
     targetDurationRange: DurationRange;
@@ -575,7 +584,7 @@ export default function App() {
         targetDurationRange: params.targetDurationRange,
         nicheTone: params.nicheTone,
         publishMode: params.publishMode,
-        status: params.publishMode === 'auto_publish' ? 'scheduled' : 'clips_ready',
+        status: 'clips_ready',
         clipsCount: returnedClips.length,
         avgViralityScore: avgScore,
         createdAt: now,
@@ -597,16 +606,25 @@ export default function App() {
         });
       }
 
-      if (params.publishMode === 'auto_publish' && returnedClips[0]) {
-        await handleScheduleOrPublishClip(returnedClips[0], {
-          privacyStatus: settings.defaultPrivacy,
-          publishNow: true,
-        });
+      const sourceUrl = params.sourceFile ? URL.createObjectURL(params.sourceFile) : null;
+      if (sourceUrl && params.sourceFile) {
+        handleAttachProjectSourceVideo(projectId, sourceUrl, params.sourceFile.name);
       }
-
       advanceStep(4);
       setActiveSection('studio');
-      setGlobalNotice(`Generated ${returnedClips.length} viral Shorts from "${newProject.title}".`);
+      if (sourceUrl && params.publishMode === 'auto_publish' && returnedClips[0] && youtubeToken) {
+        // The React project state has not committed yet. Pass this specific file and project.
+        await handleScheduleOrPublishClip(returnedClips[0], {
+          privacyStatus: settings.defaultPrivacy,
+          sourceVideoUrl: sourceUrl,
+          project: newProject,
+          publishNow: true,
+        }).catch(() => { /* Publish displays its own error. Keep the generated clips. */ });
+        return;
+      }
+      setGlobalNotice(params.publishMode === 'auto_publish' && !youtubeToken
+        ? 'Clips ready. Connect YouTube and confirm the upload in Studio.'
+        : 'Clips ready for review. ' + (sourceUrl ? 'Original attached.' : 'Attach the original once to export.'));
       setTimeout(() => setGlobalNotice(null), 5000);
     } catch (err) {
       const msg = err instanceof Error ? err.message : 'Unexpected error analyzing YouTube URL.';
@@ -738,7 +756,7 @@ export default function App() {
         targetDurationRange: cfg.targetDurationRange,
         nicheTone: cfg.nicheTone,
         publishMode: cfg.publishMode,
-        status: cfg.publishMode === 'auto_publish' ? 'scheduled' : 'clips_ready',
+        status: 'clips_ready',
         clipsCount: returnedClips.length,
         avgViralityScore: avgScore,
         createdAt: now,
@@ -972,7 +990,7 @@ export default function App() {
       return {
         error:
           res.status === 413
-            ? 'Rendered video exceeded the server upload size limit (HTTP 413). Retrying with compact binary stream.'
+            ? 'Upload exceeds the server request size limit (HTTP 413).'
             : cleaned
               ? `Server returned HTTP ${res.status}: ${cleaned.slice(0, 220)}`
               : `Publish request failed (HTTP ${res.status}).`,
@@ -1024,8 +1042,7 @@ export default function App() {
       }
     };
 
-    // Real YouTube Upload Path: Direct browser multipart upload to googleapis.com
-    // (with automatic JSON-body server fallback — zero stripped headers, zero Cloud Run 403 interception!)
+    // Live uploads must obtain a real YouTube session and video ID.
     if (ytToken) {
       if (!renderedBlob || renderedBlob.size < 100) {
         throw new Error('Rendered 9:16 video stream was empty. Please retry.');
@@ -1095,6 +1112,7 @@ export default function App() {
       sourceVideoUrl?: string | null;
       hasUploadedVideo?: boolean;
       videoStartsAtClipStart?: boolean;
+      project?: VideoProject;
       preRenderedVideo?: { blob: Blob; mimeType: string } | null;
       stayInStudio?: boolean;
       onProgress?: (stage: string) => void;
@@ -1102,7 +1120,7 @@ export default function App() {
   ) => {
     setGlobalError(null);
     const ytToken = youtubeToken || getCachedYouTubeToken();
-    const parentProject = projects.find((p) => p.id === clip.projectId) || null;
+    const parentProject = options.project || projects.find((p) => p.id === clip.projectId) || null;
     const safeMeta = applyCopyrightSafeMetadata(clip, parentProject?.channelName);
     const attachedSourceUrl =
       options.sourceVideoUrl || projectSourceVideos[clip.projectId]?.url || null;
@@ -1111,12 +1129,14 @@ export default function App() {
       let renderedBlob: Blob | null = options.preRenderedVideo?.blob ?? null;
       let videoMimeType = options.preRenderedVideo?.mimeType || 'video/webm';
 
+      if (ytToken && !options.publishNow && !(Date.parse(options.scheduledFor || '') > Date.now())) {
+        throw new Error('Select a future time for scheduled uploads.');
+      }
       if (ytToken && !renderedBlob) {
         options.onProgress?.('Step 1/3 · Rendering 9:16 vertical Short...');
         setGlobalNotice(
           `Rendering 9:16 video for "${safeMeta.title}" and uploading directly to YouTube...`
         );
-        const clipLen = Math.max(6, Math.round((clip.endTime || 30) - (clip.startTime || 0)));
         const rendered = await renderVerticalShortVideo({
           clip: {
             ...clip,
@@ -1128,7 +1148,6 @@ export default function App() {
           sourceVideoUrl: attachedSourceUrl,
           hasUploadedVideo: Boolean(options.hasUploadedVideo || attachedSourceUrl),
           videoStartsAtClipStart: options.videoStartsAtClipStart,
-          maxDurationSec: Math.min(18, clipLen),
           onProgress: options.onProgress,
         });
         renderedBlob = rendered.blob;
@@ -1190,10 +1209,9 @@ export default function App() {
       }
 
       if (isRealYouTube) {
-        const visibilityHint =
-          options.privacyStatus === 'public'
-            ? 'Live on your Shorts tab.'
-            : `Saved as ${options.privacyStatus} — open YouTube Studio to view or switch to Public.`;
+        const visibilityHint = options.publishNow
+          ? 'Check processing and visibility in YouTube Studio.'
+          : 'Check the scheduled release in YouTube Studio.';
         setGlobalNotice(
           `Uploaded "${safeMeta.title}" to YouTube (ID: ${data.youtubeVideoId}). ${visibilityHint}`
         );
@@ -1217,6 +1235,9 @@ export default function App() {
 
   const handlePublishQueuedNow = async (post: ScheduledPost) => {
     setGlobalError(null);
+    if (post.publishMode === 'youtube' && post.youtubeVideoId) {
+      throw new Error('Already uploaded. Manage this video in YouTube Studio.');
+    }
     const clip = clips.find((c) => c.id === post.clipId);
     const parentProject = projects.find((p) => p.id === post.projectId) || null;
     const ytToken = youtubeToken || getCachedYouTubeToken();
@@ -1227,7 +1248,6 @@ export default function App() {
 
       if (ytToken && clip) {
         const attachedSourceUrl = projectSourceVideos[clip.projectId]?.url || null;
-        const clipLen = Math.max(6, Math.round((clip.endTime || 30) - (clip.startTime || 0)));
         setGlobalNotice(`Rendering 9:16 video for "${post.title}" and uploading to YouTube...`);
         const rendered = await renderVerticalShortVideo({
           clip: {
@@ -1238,7 +1258,6 @@ export default function App() {
           project: parentProject,
           sourceVideoUrl: attachedSourceUrl,
           hasUploadedVideo: Boolean(attachedSourceUrl),
-          maxDurationSec: Math.min(18, clipLen),
           onProgress: (stage) => setGlobalNotice(`${post.title}: ${stage}`),
         });
         renderedBlob = rendered.blob;
@@ -1341,7 +1360,7 @@ export default function App() {
         ? 'Save MP4 to Google Drive & Upload to YouTube?'
         : 'Save MP4 Video to Google Drive?',
       description: afterSave
-        ? `This will save "${fileName}" (${sizeMb} MB) to your Google Drive, pull that MP4 cleanly from Drive, and upload it to your connected YouTube channel.`
+        ? `This will save "${fileName}" (${sizeMb} MB) to your Google Drive, then upload the same rendered file to your connected YouTube channel.`
         : `This will upload "${fileName}" (${sizeMb} MB) directly to your Google Drive account.`,
       confirmLabel: afterSave ? 'Save to Drive & Upload' : 'Save MP4 to Drive',
       onConfirm: async () => {
@@ -1359,7 +1378,8 @@ export default function App() {
 
   const handleLoadDriveVideoToStudio = async (
     file: DriveFileItem,
-    navigateToStudio = true
+    navigateToStudio = true,
+    targetClip?: GeneratedClip
   ): Promise<void> => {
     if (!driveToken) {
       setGlobalError('Connect Google Drive first to load videos from Drive.');
@@ -1368,18 +1388,13 @@ export default function App() {
     setGlobalError(null);
     setGlobalNotice(`Downloading "${file.name}" from Google Drive...`);
     try {
+      const targetProjectId = targetClip?.projectId || selectedProjectId || projects[0]?.id;
+      if (!targetProjectId) throw new Error('Create a project before attaching video.');
       const blob = await downloadDriveFileBlobDirect(driveToken, file.id);
-      if (studioLoadedVideo?.url) {
-        URL.revokeObjectURL(studioLoadedVideo.url);
-      }
-      const url = URL.createObjectURL(blob);
-      const targetProjectId = selectedProjectId || projects[0]?.id || '';
-      if (targetProjectId) {
-        handleAttachProjectSourceVideo(targetProjectId, url, file.name);
-      } else {
-        setStudioLoadedVideo({ url, fileName: file.name });
-      }
+      handleAttachProjectSourceVideo(targetProjectId, URL.createObjectURL(blob), file.name);
       if (navigateToStudio) {
+        setSelectedProjectId(targetProjectId);
+        if (targetClip) setSelectedClipId(targetClip.id);
         setActiveSection('studio');
       }
       setGlobalNotice(`Loaded "${file.name}" from Google Drive into 9:16 Shorts Studio.`);
@@ -1413,6 +1428,10 @@ export default function App() {
     if (!targetClip) {
       throw new Error('Select or generate a clip first so YouTube has title and Shorts metadata.');
     }
+    const privacy = options?.privacyStatus || settings.defaultPrivacy || 'public';
+    if (!window.confirm(
+      `Upload the entire file "${file.name}" to YouTube as ${privacy}? This skips cropping and trimming. For a Short from a longer video, choose Use as source instead.`
+    )) return;
     options?.onProgress?.(`Fetching "${file.name}" from Google Drive...`);
     const driveBlob = await downloadDriveFileBlobDirect(driveToken, file.id);
     const resolvedMime =
@@ -1423,7 +1442,7 @@ export default function App() {
           : 'video/mp4';
 
     return handleScheduleOrPublishClip(targetClip, {
-      privacyStatus: options?.privacyStatus || settings.defaultPrivacy || 'public',
+      privacyStatus: privacy,
       scheduledFor: options?.scheduledFor,
       publishNow: !options?.scheduledFor,
       preRenderedVideo: { blob: driveBlob, mimeType: resolvedMime },
@@ -1711,7 +1730,6 @@ export default function App() {
               hasYouTubeToken={Boolean(youtubeToken)}
               driveAccessToken={driveToken}
               driveRefreshNonce={driveRefreshNonce}
-              studioLoadedVideo={studioLoadedVideo}
               projectSourceVideos={projectSourceVideos}
               onAttachProjectSourceVideo={handleAttachProjectSourceVideo}
               connectedChannelTitle={settings.youtubeChannelTitle}
@@ -1769,7 +1787,7 @@ export default function App() {
               onConnectYouTube={() => handleGoogleSignIn('youtube')}
               onRequestSaveToDrive={requestSaveExportToDrive}
               onRequestSaveVideoToDrive={requestSaveVideoToDrive}
-              onLoadVideoToStudio={(file) => handleLoadDriveVideoToStudio(file, true)}
+              onLoadVideoToStudio={(file, clip) => handleLoadDriveVideoToStudio(file, true, clip)}
               onUploadDriveVideoToYouTube={(file, clip, privacy) =>
                 handleUploadDriveFileToYouTube(file, {
                   clip,

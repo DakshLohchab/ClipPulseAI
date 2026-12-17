@@ -1114,21 +1114,22 @@ export function extractClipObjectsFromModelText(
   return salvaged;
 }
 
-/**
- * Builds the validated same-origin API URL for a timestamp-trimmed YouTube video clip segment.
- * Returns null if the videoId is not a valid 11-character YouTube ID.
- */
-export function buildYouTubeClipStreamUrl(
-  videoId: string | undefined | null,
-  startTime: number,
-  endTime: number
-): string | null {
-  const cleanId = String(videoId || '').trim();
-  if (!/^[a-zA-Z0-9_-]{11}$/.test(cleanId)) return null;
-  const safeStart = Math.max(0, Math.min(21600, Math.floor(Number.isFinite(startTime) ? startTime : 0)));
-  const rawDur = (Number.isFinite(endTime) ? endTime : safeStart + 30) - safeStart;
-  const safeDur = Math.max(4, Math.min(68, Math.ceil(rawDur)));
-  return `/api/youtube/clip-video?videoId=${encodeURIComponent(cleanId)}&start=${safeStart}&duration=${safeDur}`;
+export const SOURCE_REQUIRED =
+  'Attach the full original video from your device or Drive. The YouTube link provides analysis and preview only.';
+
+export function sourceRangeError(duration: number, offset: number, cuts: ClipCutSegment[]): string | null {
+  const enabled = cuts.filter(c => c.enabled && c.end > c.start);
+  if (!enabled.length) return 'Enable at least one cut before exporting.';
+  const end = offset + Math.max(...enabled.map(c => c.end));
+  if (!Number.isFinite(duration) || duration <= 0) return 'Could not read the video duration. Try an H.264 MP4.';
+  if (!Number.isFinite(end) || offset < 0 || end > duration + 0.05) {
+    return 'The source is too short for these timestamps. Attach the full original or adjust the cuts.';
+  }
+  return null;
+}
+
+export function localScheduleInput(date: Date): string {
+  return new Date(date.getTime() - date.getTimezoneOffset() * 60000).toISOString().slice(0, 16);
 }
 
 /**
@@ -1288,6 +1289,5 @@ export function loadClipStudioPrefs(clipId: string): ClipStudioPrefs | null {
     return null;
   }
 }
-
 
 

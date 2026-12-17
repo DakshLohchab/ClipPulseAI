@@ -1,3 +1,4 @@
+import { resumeVideoUpload } from './resumableUpload';
 import firebaseConfig from '../../firebase-applet-config.json';
 import type { DriveFileItem, PrivacyStatus } from '../types/studio';
 import {
@@ -181,24 +182,7 @@ export async function verifyYouTubeChannelAccess(
   };
 }
 
-async function blobToBase64Client(blob: Blob): Promise<string> {
-  return new Promise((resolve, reject) => {
-    const reader = new FileReader();
-    reader.onloadend = () => {
-      const res = typeof reader.result === 'string' ? reader.result : '';
-      const idx = res.indexOf(',');
-      resolve(idx >= 0 ? res.slice(idx + 1) : res);
-    };
-    reader.onerror = () => reject(new Error('Failed to encode rendered video for fallback upload.'));
-    reader.readAsDataURL(blob);
-  });
-}
-
-/**
- * Uploads a rendered 9:16 video directly from the browser to YouTube Data API v3
- * via single-request multipart/related upload (full CORS, zero proxy header issues).
- * Automatically falls back to JSON-body server upload only if browser network/CORS fails.
- */
+// Start once via the same-origin proxy. Send binary chunks and query the same session after interruptions.
 export async function uploadShortToYouTubeDirect(params: {
   accessToken: string;
   title: string;
@@ -234,115 +218,48 @@ export async function uploadShortToYouTubeDirect(params: {
     { title, description, hashtags },
     { privacyStatus, scheduledFor }
   );
-  const sizeMb = (renderedBlob.size / (1024 * 1024)).toFixed(2);
-
-  // Primary Path: Direct browser multipart/related upload to googleapis.com (1 request, raw binary Blob)
-  onProgress?.(`Step 2/3 · Uploading ${sizeMb} MB 9:16 Short directly to YouTube...`);
-  try {
-    const boundary = `clippulse_yt_${Date.now().toString(36)}`;
-    const metadataPart =
-      `--${boundary}\r\n` +
-      `Content-Type: application/json; charset=UTF-8\r\n\r\n` +
-      `${JSON.stringify(payload.body)}\r\n` +
-      `--${boundary}\r\n` +
-      `Content-Type: ${safeMime}\r\n\r\n`;
-    const closingPart = `\r\n--${boundary}--\r\n`;
-    const multipartBlob = new Blob([metadataPart, renderedBlob, closingPart], {
-      type: `multipart/related; boundary=${boundary}`,
-    });
-
-    const uploadRes = await fetchWithTimeout(
-      'https://www.googleapis.com/upload/youtube/v3/videos?uploadType=multipart&part=snippet,status',
-      {
-        method: 'POST',
-        headers: {
-          Authorization: `Bearer ${cleanToken}`,
-          'Content-Type': `multipart/related; boundary=${boundary}`,
-        },
-        body: multipartBlob,
-      },
-      90000,
-      'Direct YouTube upload'
-    );
-
-    const rawText = await uploadRes.text();
-    let ytJson: { id?: string } = {};
-    try {
-      ytJson = JSON.parse(rawText);
-    } catch {
-      // non-JSON
-    }
-
-    if (!uploadRes.ok || !ytJson.id) {
-      throw new Error(formatYouTubeClientError(uploadRes.status || 502, rawText, 'video upload'));
-    }
-
-    onProgress?.('Step 3/3 · Finalizing YouTube Short record...');
-    const realId = String(ytJson.id);
-    return {
-      mode: 'youtube',
-      uploadedToYouTube: true,
-      status: scheduledFor ? 'scheduled' : 'published',
-      youtubeVideoId: realId,
-      requestLog: JSON.stringify(
-        {
-          mode: 'youtube_multipart_v3_direct_browser_uploaded',
-          youtubeVideoId: realId,
-          youtubeUrl: `https://www.youtube.com/shorts/${realId}`,
-          studioUrl: `https://studio.youtube.com/video/${realId}/edit`,
-          bytesUploaded: renderedBlob.size,
-          mimeType: safeMime,
-          payload: payload.body,
-        },
-        null,
-        2
-      ),
-    };
-  } catch (directErr) {
-    // Only fall back to server JSON-body relay on browser network/CORS TypeError; rethrow real YouTube API errors
-    if (!(directErr instanceof TypeError)) {
-      throw directErr;
-    }
+  if (scheduledFor && !(Date.parse(scheduledFor) > Date.now())) {
+    throw new Error('The scheduled time has passed. Choose a future time.');
+  }
+  onProgress?.('Opening YouTube upload session…');
+  const headers = { 'X-Google-Access-Token': cleanToken };
+  const init = await fetchWithTimeout('/api/youtube/publish/init', {
+    method: 'POST',
+    headers: { ...headers, 'Content-Type': 'application/json' },
+    body: JSON.stringify({
+      title, description, hashtags, privacyStatus, scheduledFor,
+      videoSize: renderedBlob.size, videoMimeType: safeMime,
+    }),
+  }, 30000, 'YouTube upload setup');
+  const session = await init.json().catch(() => null);
+  if (!init.ok || session?.mode !== 'youtube' || !session.uploadSessionUrl) {
+    if (init.status === 401) throw new Error('YouTube session expired. Reconnect YouTube.');
+    throw new Error(session?.error || 'Could not open a YouTube upload session. Reconnect YouTube and check the server configuration.');
   }
 
-  // Fallback Path: Same-origin Express JSON POST (token inside JSON body — immune to proxy header stripping!)
-  onProgress?.(`Step 3/3 · Relaying ${sizeMb} MB video through server fallback...`);
-  const videoBase64 = await blobToBase64Client(renderedBlob);
-  const fallbackRes = await fetchWithTimeout(
-    '/api/youtube/publish',
-    {
+  const youtubeVideoId = await resumeVideoUpload(renderedBlob, (range, body) =>
+    fetchWithTimeout('/api/youtube/publish/upload', {
       method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({
-        accessToken: cleanToken,
-        title,
-        description,
-        hashtags,
-        privacyStatus,
-        scheduledFor,
-        videoBase64,
-        videoMimeType: safeMime,
-      }),
-    },
-    90000,
-    'YouTube fallback upload'
+      headers: {
+        ...headers,
+        'Content-Type': 'application/octet-stream',
+        'X-Video-Mime-Type': safeMime,
+        'X-Upload-Session-Url': session.uploadSessionUrl,
+        'X-Upload-Range': range,
+      },
+      body,
+    }, 100000, 'YouTube upload'),
+    percent => onProgress?.('Uploading to YouTube · ' + percent + '%')
   );
-  const fbText = await fallbackRes.text();
-  let fbData: { youtubeVideoId?: string; error?: string; requestLog?: string } = {};
-  try {
-    fbData = JSON.parse(fbText);
-  } catch {
-    // non-JSON
-  }
-  if (!fallbackRes.ok || !fbData.youtubeVideoId) {
-    throw new Error(fbData.error || `YouTube upload failed (HTTP ${fallbackRes.status}).`);
-  }
   return {
     mode: 'youtube',
     uploadedToYouTube: true,
     status: scheduledFor ? 'scheduled' : 'published',
-    youtubeVideoId: String(fbData.youtubeVideoId),
-    requestLog: String(fbData.requestLog || '{}'),
+    youtubeVideoId,
+    requestLog: JSON.stringify({
+      mode: 'youtube_resumable', youtubeVideoId, bytesUploaded: renderedBlob.size,
+      mimeType: safeMime, payload: payload.body,
+    }, null, 2),
   };
 }
 
