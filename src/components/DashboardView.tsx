@@ -45,6 +45,7 @@ interface DashboardViewProps {
   isBatchRunning: boolean;
   onGenerateFromUrl: (params: {
     url: string;
+    sourceFile?: File;
     targetClipCount: number;
     targetDurationRange: DurationRange;
     nicheTone: NicheTone;
@@ -112,6 +113,7 @@ export const DashboardView: React.FC<DashboardViewProps> = ({
   const [targetClipCount, setTargetClipCount] = useState<number>(3);
   const [targetDurationRange, setTargetDurationRange] = useState<DurationRange>('30-45s');
   const [nicheTone, setNicheTone] = useState<NicheTone>('Podcast');
+  const [sourceFile, setSourceFile] = useState<File>();
   const [publishMode, setPublishMode] = useState<PublishMode>('review_queue');
   const [urlError, setUrlError] = useState<string | null>(null);
   const [statusFilter, setStatusFilter] = useState<'all' | VideoProject['status']>('all');
@@ -136,7 +138,7 @@ export const DashboardView: React.FC<DashboardViewProps> = ({
         targetClipCount,
         targetDurationRange,
         nicheTone,
-        publishMode,
+        publishMode: 'review_queue',
       });
       setBatchInput('');
       return;
@@ -148,11 +150,12 @@ export const DashboardView: React.FC<DashboardViewProps> = ({
       return;
     }
     await onGenerateFromUrl({
+      sourceFile,
       url: parsed.canonicalUrl!,
       targetClipCount,
       targetDurationRange,
       nicheTone,
-      publishMode,
+      publishMode: sourceFile ? publishMode : 'review_queue',
     });
   };
 
@@ -163,11 +166,13 @@ export const DashboardView: React.FC<DashboardViewProps> = ({
     if (multiCheck.validItems.length > 1) {
       e.preventDefault();
       setInputMode('batch');
+      setSourceFile(undefined);
+      setPublishMode('review_queue');
       setBatchInput(pasted.trim());
       setUrlError(null);
       return;
     }
-    if (!autoGenerateOnPaste || isProcessing) return;
+    if (!autoGenerateOnPaste || isProcessing || sourceFile || publishMode === 'auto_publish') return;
     const parsed = parseYouTubeUrl(pasted);
     if (parsed.valid && parsed.canonicalUrl) {
       setUrlError(null);
@@ -177,7 +182,7 @@ export const DashboardView: React.FC<DashboardViewProps> = ({
           targetClipCount,
           targetDurationRange,
           nicheTone,
-          publishMode,
+          publishMode: 'review_queue',
         });
       }, 150);
     }
@@ -251,11 +256,10 @@ export const DashboardView: React.FC<DashboardViewProps> = ({
         <div className="flex flex-col lg:flex-row lg:items-center justify-between gap-4">
           <div className="space-y-1">
             <h2 className="text-xl font-bold text-white tracking-tight">
-              Extract viral Shorts from any YouTube video
+              Find Shorts in a public YouTube video
             </h2>
             <p className="text-sm text-zinc-400">
-              Process a single episode or switch to Batch Queue to paste multiple YouTube links and
-              generate copyright-safe 9:16 clips simultaneously.
+              Use a link for analysis and preview. Attach the matching original once per project to render and upload your clips.
             </p>
           </div>
 
@@ -280,6 +284,8 @@ export const DashboardView: React.FC<DashboardViewProps> = ({
                 type="button"
                 onClick={() => {
                   setInputMode('batch');
+                  setSourceFile(undefined);
+                  setPublishMode('review_queue');
                   setUrlError(null);
                 }}
                 className={`px-3 py-1.5 text-xs font-semibold rounded-md inline-flex items-center gap-1.5 transition-colors whitespace-nowrap cursor-pointer ${
@@ -311,6 +317,14 @@ export const DashboardView: React.FC<DashboardViewProps> = ({
         </div>
 
         <form onSubmit={handleSubmit} className="space-y-5">
+          {inputMode === 'single' && (
+            <label className="block text-xs text-zinc-300 space-y-2">
+              <span>Original video for export · optional for analysis. You can also attach it from Drive in Studio.</span>
+              <input type="file" accept="video/mp4,video/webm,video/quicktime" disabled={isProcessing}
+                className="block w-full file:mr-3 file:rounded-lg file:bg-violet-600/20 file:text-violet-200 file:px-3 file:py-2"
+                onChange={e => { setSourceFile(e.target.files?.[0]); setPublishMode('review_queue'); }} />
+            </label>
+          )}
           {/* Single URL or Multi-URL Batch Input */}
           {inputMode === 'single' ? (
             <div className="flex flex-col sm:flex-row gap-3">
@@ -325,6 +339,7 @@ export const DashboardView: React.FC<DashboardViewProps> = ({
                   value={urlInput}
                   onChange={(e) => {
                     setUrlInput(e.target.value);
+                    setPublishMode('review_queue');
                     if (urlError) setUrlError(null);
                   }}
                   onPaste={handlePaste}
@@ -345,7 +360,7 @@ export const DashboardView: React.FC<DashboardViewProps> = ({
                 ) : (
                   <>
                     <Sparkles className="w-4 h-4" />
-                    <span>Generate {targetClipCount} Shorts</span>
+                    <span>{publishMode === 'auto_publish' && sourceFile ? 'Generate & publish first clip' : 'Generate ' + targetClipCount + ' Shorts'}</span>
                   </>
                 )}
               </button>
@@ -519,6 +534,8 @@ export const DashboardView: React.FC<DashboardViewProps> = ({
                 </button>
                 <button
                   type="button"
+                  disabled={!sourceFile || inputMode === 'batch'}
+                  title="Attach a matching original for single-video publishing"
                   onClick={() => setPublishMode('auto_publish')}
                   className={`flex-1 py-1.5 px-2 text-xs font-medium rounded-md transition-colors whitespace-nowrap cursor-pointer ${
                     publishMode === 'auto_publish'
@@ -526,7 +543,7 @@ export const DashboardView: React.FC<DashboardViewProps> = ({
                       : 'text-zinc-400 hover:text-zinc-200'
                   }`}
                 >
-                  Auto-Publish
+                  Publish first clip
                 </button>
               </div>
             </div>

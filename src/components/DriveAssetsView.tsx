@@ -31,7 +31,7 @@ interface DriveAssetsViewProps {
   onConnectYouTube: () => Promise<void>;
   onRequestSaveToDrive: (fileName: string, content: string, mimeType: string) => Promise<void>;
   onRequestSaveVideoToDrive: (fileName: string, blob: Blob, mimeType?: string) => Promise<void>;
-  onLoadVideoToStudio: (file: DriveFileItem) => Promise<void>;
+  onLoadVideoToStudio: (file: DriveFileItem, clip?: GeneratedClip) => Promise<void>;
   onUploadDriveVideoToYouTube: (
     file: DriveFileItem,
     clip?: GeneratedClip,
@@ -145,13 +145,11 @@ export const DriveAssetsView: React.FC<DriveAssetsViewProps> = ({
     setRenderStage('Rendering real 9:16 Short + ducked music to .mp4...');
     try {
       const srcUrl = projectSourceVideos?.[selectedClip.projectId]?.url || null;
-      const clipLen = Math.max(6, Math.round((selectedClip.endTime || 30) - (selectedClip.startTime || 0)));
       const rendered = await renderVerticalShortVideo({
         clip: selectedClip,
         project: selectedProject,
         sourceVideoUrl: srcUrl,
         hasUploadedVideo: Boolean(srcUrl),
-        maxDurationSec: Math.min(18, clipLen),
         onProgress: (stage) => setRenderStage(stage),
       });
       const ext = rendered.mimeType === 'video/mp4' ? 'mp4' : 'webm';
@@ -460,7 +458,7 @@ export const DriveAssetsView: React.FC<DriveAssetsViewProps> = ({
                               onClick={async () => {
                                 setActiveFileActionId(file.id);
                                 try {
-                                  await onLoadVideoToStudio(file);
+                                  await onLoadVideoToStudio(file, selectedClip);
                                 } finally {
                                   setActiveFileActionId(null);
                                 }
@@ -472,7 +470,7 @@ export const DriveAssetsView: React.FC<DriveAssetsViewProps> = ({
                               ) : (
                                 <Scissors className="w-3.5 h-3.5 text-violet-400" />
                               )}
-                              <span>Load in Studio</span>
+                              <span>Use as source</span>
                             </button>
 
                             <button
@@ -491,7 +489,7 @@ export const DriveAssetsView: React.FC<DriveAssetsViewProps> = ({
                               ) : (
                                 <Upload className="w-3.5 h-3.5" />
                               )}
-                              <span>Upload to YouTube</span>
+                              <span>Upload whole file</span>
                             </button>
                           </>
                         )}

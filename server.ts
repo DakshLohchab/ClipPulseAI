@@ -1,3 +1,4 @@
+import { confirmedBytes, validUploadRange } from './src/utils/resumableUpload.ts';
 import 'dotenv/config';
 import express from 'express';
 import http from 'http';
@@ -23,7 +24,7 @@ import {
   hasYouTubeUploadScope,
   normalizeUploadVideoMimeType,
   parseYouTubeUrl,
-} from './src/utils/studioLogic';
+} from './src/utils/studioLogic.ts';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
@@ -270,214 +271,13 @@ async function fetchYouTubeMetadata(canonicalUrl: string, videoId: string) {
 }
 
 // ============================================================================
-// Server-Side YouTube Timestamp-Trimmed Video Segment Extractor (SSRF-safe)
+// Temporary files for transcoding user-rendered videos
 // ============================================================================
-const YT_CACHE_DIR = path.join(os.tmpdir(), 'clippulse-yt-cache');
+const TRANSCODE_DIR = path.join(os.tmpdir(), 'clippulse-transcode');
 try {
-  fs.mkdirSync(YT_CACHE_DIR, { recursive: true });
+  fs.mkdirSync(TRANSCODE_DIR, { recursive: true });
 } catch {
   // Ignore if already exists
-}
-
-interface ResolvedYouTubeStreams {
-  videoUrl: string;
-  audioUrl?: string;
-  userAgent: string;
-  width: number;
-  height: number;
-  expiresAt: number;
-}
-
-let cachedInnertubeKey: { key: string; expiresAt: number } | null = null;
-const streamCache = new Map<string, ResolvedYouTubeStreams>();
-const inFlightExtractions = new Map<string, Promise<string>>();
-
-function isTrustedGoogleVideoUrl(rawUrl: string): boolean {
-  try {
-    const u = new URL(rawUrl);
-    return (
-      u.protocol === 'https:' &&
-      (u.hostname === 'googlevideo.com' || u.hostname.endsWith('.googlevideo.com'))
-    );
-  } catch {
-    return false;
-  }
-}
-
-async function getYouTubeInnertubeApiKey(videoId: string): Promise<string> {
-  if (cachedInnertubeKey && cachedInnertubeKey.expiresAt > Date.now()) {
-    return cachedInnertubeKey.key;
-  }
-  const watchRes = await fetch(`https://www.youtube.com/watch?v=${encodeURIComponent(videoId)}`, {
-    headers: {
-      'User-Agent':
-        'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36',
-    },
-  });
-  if (!watchRes.ok) {
-    throw new Error(`Unable to inspect YouTube video page (${watchRes.status}).`);
-  }
-  const html = await watchRes.text();
-  const keyMatch = html.match(/"INNERTUBE_API_KEY":"([^"]+)"/);
-  if (!keyMatch?.[1]) {
-    throw new Error('Could not locate YouTube player configuration.');
-  }
-  cachedInnertubeKey = { key: keyMatch[1], expiresAt: Date.now() + 30 * 60 * 1000 };
-  return keyMatch[1];
-}
-
-async function resolveYouTubeDirectStreams(videoId: string): Promise<ResolvedYouTubeStreams> {
-  const cached = streamCache.get(videoId);
-  if (cached && cached.expiresAt > Date.now()) {
-    return cached;
-  }
-
-  const apiKey = await getYouTubeInnertubeApiKey(videoId);
-  const clients = [
-    {
-      ua: 'com.google.android.apps.youtube.vr.oculus/1.60.19 (Linux; U; Android 12L; eureka-user Build/SQ3A.220605.009.A1) gzip',
-      client: {
-        clientName: 'ANDROID_VR',
-        clientVersion: '1.60.19',
-        deviceMake: 'Oculus',
-        deviceModel: 'Quest 3',
-        osName: 'Android',
-        osVersion: '12L',
-        androidSdkVersion: 32,
-        hl: 'en',
-        gl: 'US',
-      },
-    },
-    {
-      ua: 'com.google.ios.youtube/20.10.4 (iPhone16,2; U; CPU iOS 18_3_2 like Mac OS X;)',
-      client: {
-        clientName: 'IOS',
-        clientVersion: '20.10.4',
-        deviceMake: 'Apple',
-        deviceModel: 'iPhone16,2',
-        osName: 'iPhone',
-        osVersion: '18.3.2.22D82',
-        hl: 'en',
-        gl: 'US',
-      },
-    },
-    {
-      ua: 'com.google.android.youtube/20.10.38 (Linux; U; Android 14) gzip',
-      client: {
-        clientName: 'ANDROID',
-        clientVersion: '20.10.38',
-        androidSdkVersion: 34,
-        hl: 'en',
-        gl: 'US',
-      },
-    },
-  ];
-
-  type FormatEntry = {
-    url?: string;
-    mimeType?: string;
-    width?: number;
-    height?: number;
-    bitrate?: number;
-  };
-
-  for (const profile of clients) {
-    try {
-      const controller = new AbortController();
-      const timer = setTimeout(() => controller.abort(), 8000);
-      const playerRes = await fetch(
-        `https://www.youtube.com/youtubei/v1/player?key=${encodeURIComponent(apiKey)}&prettyPrint=false`,
-        {
-          method: 'POST',
-          signal: controller.signal,
-          headers: {
-            'Content-Type': 'application/json',
-            'User-Agent': profile.ua,
-          },
-          body: JSON.stringify({
-            videoId,
-            context: { client: profile.client },
-            contentCheckOk: true,
-            racyCheckOk: true,
-          }),
-        }
-      );
-      clearTimeout(timer);
-      if (!playerRes.ok) continue;
-
-      const data = (await playerRes.json()) as {
-        playabilityStatus?: { status?: string };
-        streamingData?: {
-          formats?: FormatEntry[];
-          adaptiveFormats?: FormatEntry[];
-        };
-      };
-
-      const formats = data?.streamingData?.formats ?? [];
-      const adaptive = data?.streamingData?.adaptiveFormats ?? [];
-
-      // Prefer muxed progressive H.264 MP4 first — cuts a 30s timestamp clip in ~0.3s!
-      const progressive = formats.find(
-        (f) =>
-          Boolean(f.url) &&
-          isTrustedGoogleVideoUrl(f.url!) &&
-          String(f.mimeType || '').includes('video/mp4')
-      );
-      if (progressive?.url) {
-        const resolved: ResolvedYouTubeStreams = {
-          videoUrl: progressive.url,
-          userAgent: profile.ua,
-          width: Number(progressive.width || 640),
-          height: Number(progressive.height || 360),
-          expiresAt: Date.now() + 12 * 60 * 1000,
-        };
-        streamCache.set(videoId, resolved);
-        return resolved;
-      }
-
-      // Fallback: 720p/480p H.264 MP4 adaptive + M4A audio
-      const avcVideos = adaptive
-        .filter(
-          (f) =>
-            Boolean(f.url) &&
-            isTrustedGoogleVideoUrl(f.url!) &&
-            String(f.mimeType || '').includes('video/mp4') &&
-            String(f.mimeType || '').includes('avc1') &&
-            Number(f.height || 0) >= 360 &&
-            Number(f.height || 0) <= 1080
-        )
-        .sort((a, b) => {
-          const score = (h: number) => (h === 480 ? 3 : h === 720 ? 2 : h === 360 ? 1 : 0);
-          return score(Number(b.height || 0)) - score(Number(a.height || 0));
-        });
-
-      const m4aAudio = adaptive
-        .filter(
-          (f) =>
-            Boolean(f.url) &&
-            isTrustedGoogleVideoUrl(f.url!) &&
-            String(f.mimeType || '').includes('audio/mp4')
-        )
-        .sort((a, b) => Number(b.bitrate || 0) - Number(a.bitrate || 0))[0];
-
-      if (avcVideos[0]?.url && m4aAudio?.url) {
-        const resolved: ResolvedYouTubeStreams = {
-          videoUrl: avcVideos[0].url,
-          audioUrl: m4aAudio.url,
-          userAgent: profile.ua,
-          width: Number(avcVideos[0].width || 854),
-          height: Number(avcVideos[0].height || 480),
-          expiresAt: Date.now() + 12 * 60 * 1000,
-        };
-        streamCache.set(videoId, resolved);
-        return resolved;
-      }
-    } catch {
-      // Try next Innertube client profile
-    }
-  }
-
-  throw new Error('This YouTube video stream is restricted or unavailable for direct clipping.');
 }
 
 function runFfmpegAsync(args: string[], timeoutMs = 28000): Promise<void> {
@@ -489,7 +289,7 @@ function runFfmpegAsync(args: string[], timeoutMs = 28000): Promise<void> {
     });
     const timer = setTimeout(() => {
       child.kill('SIGKILL');
-      reject(new Error('Video segment extraction timed out.'));
+      reject(new Error('Video conversion timed out.'));
     }, timeoutMs);
     child.on('error', (err) => {
       clearTimeout(timer);
@@ -504,127 +304,6 @@ function runFfmpegAsync(args: string[], timeoutMs = 28000): Promise<void> {
       }
     });
   });
-}
-
-async function extractYouTubeClipFile(
-  videoId: string,
-  startSec: number,
-  durationSec: number
-): Promise<string> {
-  const cacheKey = `${videoId}_${startSec}_${durationSec}`;
-  const targetPath = path.join(YT_CACHE_DIR, `${cacheKey}.mp4`);
-
-  if (fs.existsSync(targetPath) && fs.statSync(targetPath).size > 2048) {
-    return targetPath;
-  }
-
-  const existingPromise = inFlightExtractions.get(cacheKey);
-  if (existingPromise) return existingPromise;
-
-  const job = (async () => {
-    const tempPath = path.join(YT_CACHE_DIR, `${cacheKey}_${Date.now()}.tmp.mp4`);
-    try {
-      const streams = await resolveYouTubeDirectStreams(videoId);
-      const buildInputArgs = () => {
-        const inputArgs = [
-          '-y',
-          '-loglevel',
-          'error',
-          '-user_agent',
-          streams.userAgent,
-          '-ss',
-          String(startSec),
-          '-t',
-          String(durationSec),
-          '-i',
-          streams.videoUrl,
-        ];
-        if (streams.audioUrl) {
-          inputArgs.push(
-            '-user_agent',
-            streams.userAgent,
-            '-ss',
-            String(startSec),
-            '-t',
-            String(durationSec),
-            '-i',
-            streams.audioUrl,
-            '-map',
-            '0:v:0',
-            '-map',
-            '1:a:0'
-          );
-        }
-        return inputArgs;
-      };
-
-      try {
-        // Fast stream copy cut (~2-5s for HD clip, zero quality loss)
-        await runFfmpegAsync(
-          [...buildInputArgs(), '-c:v', 'copy', '-c:a', 'copy', '-shortest', '-movflags', '+faststart', tempPath],
-          24000
-        );
-      } catch {
-        // Re-encode fallback if source keyframes refuse copy muxing
-        await runFfmpegAsync(
-          [
-            ...buildInputArgs(),
-            '-c:v',
-            'libx264',
-            '-preset',
-            'ultrafast',
-            '-crf',
-            '24',
-            '-c:a',
-            'aac',
-            '-b:a',
-            '128k',
-            '-shortest',
-            '-movflags',
-            '+faststart',
-            tempPath,
-          ],
-          32000
-        );
-      }
-
-      if (!fs.existsSync(tempPath) || fs.statSync(tempPath).size < 2048) {
-        throw new Error('Extracted video clip was empty.');
-      }
-      fs.renameSync(tempPath, targetPath);
-
-      // Keep cache directory bounded to most recent 24 clip segments
-      try {
-        const entries = fs
-          .readdirSync(YT_CACHE_DIR)
-          .filter((f) => f.endsWith('.mp4') && !f.endsWith('.tmp.mp4'))
-          .map((f) => {
-            const p = path.join(YT_CACHE_DIR, f);
-            return { p, mtime: fs.statSync(p).mtimeMs };
-          })
-          .sort((a, b) => b.mtime - a.mtime);
-        for (const stale of entries.slice(24)) {
-          fs.unlinkSync(stale.p);
-        }
-      } catch {
-        // Non-fatal cache pruning
-      }
-
-      return targetPath;
-    } catch (err) {
-      try {
-        if (fs.existsSync(tempPath)) fs.unlinkSync(tempPath);
-      } catch {
-        // Ignore cleanup failure
-      }
-      throw err;
-    } finally {
-      inFlightExtractions.delete(cacheKey);
-    }
-  })();
-
-  inFlightExtractions.set(cacheKey, job);
-  return job;
 }
 
 function buildClipSchema(targetClipCount = 3) {
@@ -881,73 +560,9 @@ async function startServer() {
     return res.json(metadata);
   });
 
-  // 2a. Non-throwing clip readiness probe (HTTP 200 always, pre-cuts segment in ~0.3-1.2s when allowed)
-  app.get('/api/youtube/clip-status', async (req, res) => {
-    const videoId = String(req.query.videoId || '').trim();
-    if (!/^[a-zA-Z0-9_-]{11}$/.test(videoId)) {
-      return res.json({ available: false, reason: 'Invalid YouTube video ID.' });
-    }
-    const startSec = Math.max(0, Math.min(21600, Math.floor(Number(req.query.start) || 0)));
-    const durationSec = Math.max(4, Math.min(68, Math.ceil(Number(req.query.duration) || 30)));
-    try {
-      await extractYouTubeClipFile(videoId, startSec, durationSec);
-      return res.json({
-        available: true,
-        streamUrl: `/api/youtube/clip-video?videoId=${encodeURIComponent(videoId)}&start=${startSec}&duration=${durationSec}`,
-      });
-    } catch (err) {
-      return res.json({
-        available: false,
-        reason: err instanceof Error ? err.message : 'Direct server extraction unavailable for this video.',
-      });
-    }
-  });
-
-  // 2b. Real YouTube Timestamp-Trimmed HD Video Segment Stream (same-origin MP4 with byte-range seeking)
-  app.get('/api/youtube/clip-video', async (req, res) => {
-    try {
-      const videoId = String(req.query.videoId || '').trim();
-      if (!/^[a-zA-Z0-9_-]{11}$/.test(videoId)) {
-        return res.status(400).json({ error: 'Valid 11-character YouTube videoId is required.' });
-      }
-      const startSec = Math.max(0, Math.min(21600, Math.floor(Number(req.query.start) || 0)));
-      const durationSec = Math.max(4, Math.min(68, Math.ceil(Number(req.query.duration) || 30)));
-
-      const filePath = await extractYouTubeClipFile(videoId, startSec, durationSec);
-      const stat = fs.statSync(filePath);
-      const fileSize = stat.size;
-      const range = req.headers.range;
-
-      res.setHeader('Content-Type', 'video/mp4');
-      res.setHeader('Accept-Ranges', 'bytes');
-      res.setHeader('Cache-Control', 'public, max-age=3600');
-
-      if (range) {
-        const parts = range.replace(/bytes=/, '').split('-');
-        const start = Math.max(0, parseInt(parts[0], 10) || 0);
-        const end = parts[1] ? Math.min(fileSize - 1, parseInt(parts[1], 10)) : fileSize - 1;
-        if (start >= fileSize || end < start) {
-          res.status(416).setHeader('Content-Range', `bytes */${fileSize}`);
-          return res.end();
-        }
-        const chunkSize = end - start + 1;
-        res.status(206);
-        res.setHeader('Content-Range', `bytes ${start}-${end}/${fileSize}`);
-        res.setHeader('Content-Length', chunkSize);
-        fs.createReadStream(filePath, { start, end }).pipe(res);
-      } else {
-        res.status(200);
-        res.setHeader('Content-Length', fileSize);
-        fs.createReadStream(filePath).pipe(res);
-      }
-    } catch (err) {
-      return res.status(502).json({
-        error:
-          err instanceof Error
-            ? err.message
-            : 'Unable to extract video clip from this YouTube link.',
-      });
-    }
+  // Older tabs may still probe for a downloadable segment. Never fetch YouTube media.
+  app.get(['/api/youtube/clip-status', '/api/youtube/clip-video'], (_req, res) => {
+    res.status(410).json({ available: false, reason: 'Attach the original video in Studio.' });
   });
 
   // 3. AI Clip Discovery Engine (gemini-4-hydrogen with Structured JSON Output)
@@ -1756,7 +1371,8 @@ async function startServer() {
       return (
         parsed.protocol === 'https:' &&
         (parsed.hostname === 'www.googleapis.com' || parsed.hostname === 'upload.googleapis.com') &&
-        parsed.pathname.startsWith('/upload/youtube/')
+        !parsed.username && !parsed.password && !parsed.port &&
+        parsed.pathname === '/upload/youtube/v3/videos'
       );
     } catch {
       return false;
@@ -1765,6 +1381,7 @@ async function startServer() {
 
   // 10a. Step 1 — Lightweight Resumable Upload Session Init (tiny ~1KB JSON, never hits payload limits)
   app.post('/api/youtube/publish/init', async (req, res) => {
+    res.set('Cache-Control', 'no-store');
     try {
       const {
         title,
@@ -1899,20 +1516,28 @@ async function startServer() {
         }
 
         const videoBuffer = Buffer.isBuffer(req.body) ? req.body : Buffer.alloc(0);
-        if (videoBuffer.length < 100) {
-          return res.status(400).json({ error: 'Uploaded video payload was empty.' });
+        const range = String(req.headers['x-upload-range'] || '');
+        if (range ? !validUploadRange(range, videoBuffer.length) : videoBuffer.length < 100) {
+          return res.status(400).json({ error: 'Invalid video payload or byte range.' });
         }
 
         const uploadRes = await fetch(uploadSessionUrl, {
           method: 'PUT',
+          redirect: 'manual',
           headers: {
             Authorization: authHeader,
             'Content-Type': safeMime,
             'Content-Length': String(videoBuffer.length),
+            ...(range ? { 'Content-Range': range } : {}),
           },
           body: new Uint8Array(videoBuffer),
           signal: AbortSignal.timeout(90000),
         });
+        const retryAfter = uploadRes.headers.get('retry-after');
+        if (retryAfter) res.set('Retry-After', retryAfter);
+        if (uploadRes.status === 308) {
+          return res.json({ nextOffset: confirmedBytes(uploadRes.headers.get('range')) });
+        }
 
         const uploadText = await uploadRes.text();
         let ytJson: { id?: string; error?: { message?: string } } = {};
@@ -2239,8 +1864,8 @@ async function startServer() {
         return res.status(400).json({ error: 'Input video payload was empty.' });
       }
       const uid = `${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 8)}`;
-      const inPath = path.join(YT_CACHE_DIR, `transcode_in_${uid}.webm`);
-      const outPath = path.join(YT_CACHE_DIR, `transcode_out_${uid}.mp4`);
+      const inPath = path.join(TRANSCODE_DIR, `transcode_in_${uid}.webm`);
+      const outPath = path.join(TRANSCODE_DIR, `transcode_out_${uid}.mp4`);
       try {
         fs.writeFileSync(inPath, inputBuffer);
         await runFfmpegAsync(
@@ -2305,25 +1930,21 @@ async function startServer() {
         videoTitle = '',
         nicheTone = 'Comedy',
         durationSec = 30,
-        startTime = 0,
         captions = [],
-        youtubeUrl = '',
         frames = [],
       } = req.body as {
         videoTitle?: string;
         nicheTone?: string;
         durationSec?: number;
-        startTime?: number;
         captions?: Array<{ start?: number; end?: number; text?: string }>;
-        youtubeUrl?: string;
         frames?: Array<{ timeSec?: number; imageBase64?: string }>;
       };
 
       const safeDur = Math.max(4, Math.min(120, Number(durationSec) || 30));
-      const safeStart = Math.max(0, Math.floor(Number(startTime) || 0));
+
 
       type SampleFrame = { timeSec: number; imageBase64: string };
-      let sampleFrames: SampleFrame[] = Array.isArray(frames)
+      const sampleFrames: SampleFrame[] = Array.isArray(frames)
         ? frames
             .filter(
               (f) =>
@@ -2337,70 +1958,6 @@ async function startServer() {
               imageBase64: String(f.imageBase64).replace(/^data:image\/[^;]+;base64,/, ''),
             }))
         : [];
-
-      // If no browser frames arrived (e.g. YouTube embed fallback), attempt fast server FFmpeg sampling from extracted YT clip
-      if (sampleFrames.length === 0 && youtubeUrl) {
-        const parsedYt = parseYouTubeUrl(youtubeUrl);
-        if (parsedYt.valid && parsedYt.videoId) {
-          try {
-            const mp4Path = await withTimeout(
-              extractYouTubeClipFile(parsedYt.videoId, safeStart, Math.min(30, Math.ceil(safeDur))),
-              9000,
-              'Spotlight frame extraction'
-            );
-            const uid = `${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 6)}`;
-            const sampleTimes = [0.4, safeDur * 0.28, safeDur * 0.56, Math.max(0.8, safeDur - 1.0)].map(
-              (t) => Number(Math.max(0.2, Math.min(safeDur - 0.2, t)).toFixed(2))
-            );
-            const extractedFrames: SampleFrame[] = [];
-            for (let i = 0; i < sampleTimes.length; i++) {
-              const tSec = sampleTimes[i];
-              const jpgPath = path.join(YT_CACHE_DIR, `spot_${uid}_${i}.jpg`);
-              try {
-                await runFfmpegAsync(
-                  [
-                    '-y',
-                    '-loglevel',
-                    'error',
-                    '-ss',
-                    String(tSec),
-                    '-i',
-                    mp4Path,
-                    '-vframes',
-                    '1',
-                    '-vf',
-                    'scale=512:-2',
-                    '-q:v',
-                    '5',
-                    jpgPath,
-                  ],
-                  4500
-                );
-                if (fs.existsSync(jpgPath)) {
-                  const buf = fs.readFileSync(jpgPath);
-                  if (buf.length > 200) {
-                    extractedFrames.push({
-                      timeSec: tSec,
-                      imageBase64: buf.toString('base64'),
-                    });
-                  }
-                }
-              } finally {
-                try {
-                  if (fs.existsSync(jpgPath)) fs.unlinkSync(jpgPath);
-                } catch {
-                  // ignore
-                }
-              }
-            }
-            if (extractedFrames.length > 0) {
-              sampleFrames = extractedFrames;
-            }
-          } catch {
-            // Fall through cleanly to caption + metadata dialogue analysis
-          }
-        }
-      }
 
       const captionLines = Array.isArray(captions)
         ? captions

@@ -47,7 +47,9 @@ import type {
 } from '../types/studio';
 import {
   buildDefaultCutList,
-  buildYouTubeClipStreamUrl,
+  localScheduleInput,
+  sourceRangeError,
+  SOURCE_REQUIRED,
   computeCopyrightSafetyScore,
   computeDuckingGain,
   computeEffectiveCutDuration,
@@ -83,7 +85,6 @@ interface ShortsStudioViewProps {
   hasYouTubeToken: boolean;
   driveAccessToken: string | null;
   driveRefreshNonce?: number;
-  studioLoadedVideo?: { url: string; fileName: string } | null;
   projectSourceVideos?: Record<string, { url: string; fileName: string }>;
   onAttachProjectSourceVideo?: (projectId: string, url: string, fileName: string) => void;
   connectedChannelTitle?: string;
@@ -192,7 +193,6 @@ export const ShortsStudioView: React.FC<ShortsStudioViewProps> = ({
   hasYouTubeToken,
   driveAccessToken,
   driveRefreshNonce = 0,
-  studioLoadedVideo,
   projectSourceVideos,
   onAttachProjectSourceVideo,
   connectedChannelTitle,
@@ -245,16 +245,18 @@ export const ShortsStudioView: React.FC<ShortsStudioViewProps> = ({
   } | null>(null);
   const [statusMessage, setStatusMessage] = useState<string | null>(null);
   const [errorMessage, setErrorMessage] = useState<string | null>(null);
-  const [uploadedVideoUrl, setUploadedVideoUrl] = useState<string | null>(null);
-  const [loadedFileName, setLoadedFileName] = useState<string | null>(null);
-  const [autoYoutubeClipUrl, setAutoYoutubeClipUrl] = useState<string | null>(null);
-  const [videoLoadState, setVideoLoadState] = useState<'idle' | 'loading' | 'ready' | 'fallback_embed'>('idle');
-  const [videoRetryNonce, setVideoRetryNonce] = useState(0);
+  const attached = activeProject ? projectSourceVideos?.[activeProject.id] : undefined;
+  const uploadedVideoUrl = attached?.url || null;
+  const activeVideoUrl = uploadedVideoUrl;
+  const [decoded, setDecoded] = useState<{ url: string; duration: number } | null>(null);
+  const videoLoadState = !uploadedVideoUrl ? 'fallback_embed'
+    : decoded?.url !== uploadedVideoUrl ? 'loading'
+    : decoded.duration > 0 ? 'ready' : 'error';
   const [isMuted, setIsMuted] = useState(true);
   const [publishPrivacy, setPublishPrivacy] = useState<PrivacyStatus>('public');
   const [scheduleDateTime, setScheduleDateTime] = useState(() => {
     const d = new Date(Date.now() + 2 * 60 * 60 * 1000);
-    return d.toISOString().slice(0, 16);
+    return localScheduleInput(d);
   });
 
   // Google Drive MP4 Picker state
@@ -280,13 +282,17 @@ export const ShortsStudioView: React.FC<ShortsStudioViewProps> = ({
   const uploadedVideoRef = useRef<HTMLVideoElement | null>(null);
   const youtubeIframeRef = useRef<HTMLIFrameElement | null>(null);
   const fileInputRef = useRef<HTMLInputElement | null>(null);
-  const localObjectUrlRef = useRef<string | null>(null);
   const musicCtxRef = useRef<AudioContext | null>(null);
   const musicGainRef = useRef<GainNode | null>(null);
   const musicSrcRef = useRef<AudioBufferSourceNode | null>(null);
   const activeMusicKeyRef = useRef<string>('');
   const auditionTimerRef = useRef<number | null>(null);
   const spotlightAutoKeyRef = useRef<string>('');
+  const spotlightRequest = useRef(0);
+  useEffect(() => {
+    spotlightRequest.current++;
+    setIsAnalyzingSpotlight(false);
+  }, [activeClip?.id, activeVideoUrl]);
 
   useEffect(() => {
     setDraft(activeClip);
@@ -304,29 +310,14 @@ export const ShortsStudioView: React.FC<ShortsStudioViewProps> = ({
     }
   }, [activeClip?.id]);
 
-  // Restore any source MP4 already loaded for the active project across tabs
   useEffect(() => {
-    if (!activeProject?.id) return;
-    const saved = projectSourceVideos?.[activeProject.id];
-    if (saved?.url && uploadedVideoUrl !== saved.url) {
-      setUploadedVideoUrl(saved.url);
-      setLoadedFileName(saved.fileName);
-      setPreviewSource('studio');
-      setRealVideoGate(null);
-      setPublishError(null);
-    }
-  }, [activeProject?.id, projectSourceVideos?.[activeProject?.id || '']?.url]);
-
-  // Sync MP4 loaded from Google Drive Assets into the Studio viewport
-  useEffect(() => {
-    if (!studioLoadedVideo?.url) return;
-    setUploadedVideoUrl(studioLoadedVideo.url);
-    setLoadedFileName(studioLoadedVideo.fileName);
     setPreviewSource('studio');
     setRealVideoGate(null);
     setPublishError(null);
-    setStatusMessage(`Loaded "${studioLoadedVideo.fileName}" from Google Drive — ready for 9:16 MP4 export & upload.`);
-  }, [studioLoadedVideo?.url, studioLoadedVideo?.fileName]);
+    setErrorMessage(null);
+    setPublishResult(null);
+    setStatusMessage(null);
+  }, [activeProject?.id, uploadedVideoUrl]);
 
   // Load Google Drive MP4 files when Drive is connected and picker is opened or refreshed
   useEffect(() => {
@@ -358,69 +349,6 @@ export const ShortsStudioView: React.FC<ShortsStudioViewProps> = ({
     };
   }, [driveAccessToken, driveRefreshNonce, showDrivePicker]);
 
-  // Automatically probe & extract the real timestamp-trimmed MP4 clip from the YouTube link.
-  // If YouTube's datacenter bot-check restricts server extraction for a specific video, seamlessly
-  // switch to the Chromeless Overscanned 9:16 YouTube Video Player (zero console errors, real video always!).
-  useEffect(() => {
-    if (uploadedVideoUrl) {
-      setAutoYoutubeClipUrl(null);
-      setVideoLoadState('ready');
-      return;
-    }
-    if (!activeProject || !draft) {
-      setAutoYoutubeClipUrl(null);
-      setVideoLoadState('idle');
-      return;
-    }
-    const streamCandidate = buildYouTubeClipStreamUrl(
-      activeProject.youtubeVideoId,
-      draft.startTime,
-      draft.endTime
-    );
-    if (!streamCandidate) {
-      setAutoYoutubeClipUrl(null);
-      setVideoLoadState('idle');
-      return;
-    }
-
-    let cancelled = false;
-    const statusUrl = streamCandidate.replace('/api/youtube/clip-video', '/api/youtube/clip-status');
-    setVideoLoadState('loading');
-
-    const timer = window.setTimeout(async () => {
-      try {
-        const res = await fetch(statusUrl);
-        const data = (await res.json().catch(() => null)) as {
-          available?: boolean;
-          streamUrl?: string;
-        } | null;
-        if (cancelled) return;
-        if (res.ok && data?.available && data.streamUrl) {
-          const urlWithNonce =
-            videoRetryNonce > 0 ? `${data.streamUrl}&r=${videoRetryNonce}` : data.streamUrl;
-          setAutoYoutubeClipUrl(urlWithNonce);
-          setVideoLoadState('loading');
-        } else {
-          setAutoYoutubeClipUrl(null);
-          setVideoLoadState('fallback_embed');
-        }
-      } catch {
-        if (!cancelled) {
-          setAutoYoutubeClipUrl(null);
-          setVideoLoadState('fallback_embed');
-        }
-      }
-    }, 300);
-
-    return () => {
-      cancelled = true;
-      window.clearTimeout(timer);
-    };
-  }, [uploadedVideoUrl, activeProject?.youtubeVideoId, draft?.startTime, draft?.endTime, videoRetryNonce]);
-
-  const activeVideoUrl = uploadedVideoUrl || autoYoutubeClipUrl;
-  const videoStartsAtClipStart = !uploadedVideoUrl && Boolean(autoYoutubeClipUrl);
-
   const [isApplyingAll, setIsApplyingAll] = useState(false);
   const [isQueueingAll, setIsQueueingAll] = useState(false);
 
@@ -447,7 +375,7 @@ export const ShortsStudioView: React.FC<ShortsStudioViewProps> = ({
     return () => window.clearInterval(interval);
   }, [isPlaying, clipDuration, draft?.id]);
 
-  // Sync active video (real YouTube MP4 clip or local MP4) playback + mute state
+  // Sync active video (attached original) playback + mute state
   useEffect(() => {
     const vid = uploadedVideoRef.current;
     if (vid && activeVideoUrl && draft) {
@@ -482,17 +410,14 @@ export const ShortsStudioView: React.FC<ShortsStudioViewProps> = ({
     if (!vid || !activeVideoUrl || !draft || videoLoadState !== 'ready') return;
     const cutState = getActiveCutAtTime(activeCuts, currentTime);
     if (Number.isFinite(vid.duration) && vid.duration > 0) {
-      const effectiveOffset =
-        videoStartsAtClipStart || vid.duration <= (draft.startTime || 0) + 2
-          ? 0
-          : draft.startTime || 0;
+      const effectiveOffset = draft.startTime || 0;
       const targetSec = effectiveOffset + cutState.sourceOffsetSec;
       const clamped = Math.max(0, Math.min(vid.duration - 0.1, targetSec));
       if (!isPlaying ? Math.abs(vid.currentTime - clamped) > 0.08 : Math.abs(vid.currentTime - clamped) > 0.65) {
         vid.currentTime = clamped;
       }
     }
-  }, [currentTime, isPlaying, activeVideoUrl, videoLoadState, videoStartsAtClipStart, draft, activeCuts]);
+  }, [currentTime, isPlaying, activeVideoUrl, videoLoadState, draft, activeCuts]);
 
   const stopMusicPlayback = () => {
     if (auditionTimerRef.current !== null) {
@@ -633,7 +558,21 @@ export const ShortsStudioView: React.FC<ShortsStudioViewProps> = ({
     }, 8000);
   };
 
-  if (!draft || !activeProject) {
+  const sourceIssue = !uploadedVideoUrl ? SOURCE_REQUIRED
+    : videoLoadState === 'loading' ? 'Checking the attached video…'
+    : videoLoadState === 'error' ? 'Cannot decode this video. Try an H.264 MP4.'
+    : sourceRangeError(decoded?.duration || 0, draft?.startTime || 0, activeCuts);
+  useEffect(() => { if (!sourceIssue) setRealVideoGate(null); }, [sourceIssue]);
+  const hasDirectMp4Source = !sourceIssue && draft?.projectId === activeProject?.id;
+  useEffect(() => {
+    if (!draft || draft.id !== activeClip?.id || draft.aiSpotlightTracking === false || !hasDirectMp4Source || draft.cropKeyframes?.length || isAnalyzingSpotlight) return;
+    const autoKey = draft.id + ':' + activeVideoUrl;
+    if (spotlightAutoKeyRef.current === autoKey) return;
+    spotlightAutoKeyRef.current = autoKey;
+    void handleAnalyzeSpeakerSpotlight(true);
+  }, [draft?.id, activeVideoUrl, hasDirectMp4Source, isAnalyzingSpotlight]);
+
+  if (!draft || !activeProject || draft.projectId !== activeProject.id) {
     return (
       <div className="bg-zinc-900/70 border border-zinc-800 rounded-xl p-12 text-center space-y-3">
         <Film className="w-9 h-9 text-zinc-600 mx-auto" />
@@ -711,6 +650,7 @@ export const ShortsStudioView: React.FC<ShortsStudioViewProps> = ({
 
   const handleAnalyzeSpeakerSpotlight = async (isAuto = false) => {
     if (!draft || !activeProject || isAnalyzingSpotlight) return;
+    const request = ++spotlightRequest.current;
     setIsAnalyzingSpotlight(true);
     setSpotlightError(null);
     if (!isAuto) {
@@ -727,7 +667,7 @@ export const ShortsStudioView: React.FC<ShortsStudioViewProps> = ({
             : clipDuration;
         sampledFrames = await extractVideoSampleFrames(
           activeVideoUrl,
-          videoStartsAtClipStart ? 0 : draft.startTime || 0,
+          draft.startTime || 0,
           effectiveDur,
           4
         );
@@ -742,7 +682,6 @@ export const ShortsStudioView: React.FC<ShortsStudioViewProps> = ({
           durationSec: clipDuration,
           startTime: draft.startTime,
           captions: draft.captions || [],
-          youtubeUrl: activeProject.youtubeUrl,
           frames: sampledFrames,
         }),
       });
@@ -755,6 +694,7 @@ export const ShortsStudioView: React.FC<ShortsStudioViewProps> = ({
         modelUsed?: string;
       } | null;
 
+      if (request !== spotlightRequest.current) return;
       if (!res.ok || !data?.keyframes?.length) {
         throw new Error(data?.error || 'Could not detect speaker positions.');
       }
@@ -790,42 +730,27 @@ export const ShortsStudioView: React.FC<ShortsStudioViewProps> = ({
         );
       }
     } catch (err) {
-      if (!isAuto) {
+      if (!isAuto && request === spotlightRequest.current) {
         const msg = err instanceof Error ? err.message : 'AI Speaker Spotlight analysis failed.';
         setSpotlightError(msg);
       }
     } finally {
-      setIsAnalyzingSpotlight(false);
+      if (request === spotlightRequest.current) setIsAnalyzingSpotlight(false);
     }
   };
-
-  // Automatically analyze speaking characters once when a new video stream loads for a clip without keyframes
-  useEffect(() => {
-    if (!draft || !activeVideoUrl || videoLoadState !== 'ready') return;
-    if (Array.isArray(draft.cropKeyframes) && draft.cropKeyframes.length > 0) return;
-    const autoKey = `${draft.id}:${activeVideoUrl}`;
-    if (spotlightAutoKeyRef.current === autoKey) return;
-    spotlightAutoKeyRef.current = autoKey;
-    void handleAnalyzeSpeakerSpotlight(true);
-  }, [draft?.id, activeVideoUrl, videoLoadState]);
 
   const handleUploadLocalSource = (e: React.ChangeEvent<HTMLInputElement>) => {
     const file = e.target.files?.[0];
     if (!file) return;
     const objectUrl = URL.createObjectURL(file);
-    localObjectUrlRef.current = objectUrl;
-    setUploadedVideoUrl(objectUrl);
-    setLoadedFileName(file.name);
+    e.target.value = '';
     if (activeProject?.id) {
       onAttachProjectSourceVideo?.(activeProject.id, objectUrl, file.name);
     }
     setPreviewSource('studio');
     setRealVideoGate(null);
     setPublishError(null);
-    setStatusMessage(`Loaded "${file.name}" — ready to render 9:16 MP4, save to Google Drive, or upload to YouTube.`);
   };
-
-  const hasDirectMp4Source = Boolean(activeVideoUrl) && videoLoadState === 'ready';
 
   const makeSafeMp4Name = (mimeType: string) => {
     const ext = mimeType.includes('mp4') ? 'mp4' : 'webm';
@@ -841,8 +766,7 @@ export const ShortsStudioView: React.FC<ShortsStudioViewProps> = ({
     if (!hasDirectMp4Source) {
       setRealVideoGate({
         action: 'render',
-        message:
-          'YouTube blocked direct server MP4 extraction for this link. Load the raw MP4 from your device or Google Drive so ClipPulse can render your real 9:16 cropped clip with Gemini Speaker Spotlight, captions & music.',
+        message: sourceIssue || SOURCE_REQUIRED,
       });
       setPublishProgress(null);
       return;
@@ -865,8 +789,6 @@ export const ShortsStudioView: React.FC<ShortsStudioViewProps> = ({
         uploadedVideoEl: uploadedVideoRef.current,
         sourceVideoUrl: uploadedVideoUrl || undefined,
         hasUploadedVideo: true,
-        videoStartsAtClipStart,
-        maxDurationSec: Math.min(18, Math.max(6, Math.round(clipDuration))),
         onProgress: (stage) => {
           setPublishProgress(stage);
           setStatusMessage(stage);
@@ -898,7 +820,7 @@ export const ShortsStudioView: React.FC<ShortsStudioViewProps> = ({
     }
   };
 
-  // Renders real 9:16 MP4 -> saves directly to Google Drive -> optionally pulls that exact MP4 from Drive & uploads to YouTube
+  // Reuse the rendered bytes after saving to Drive.
   const handleSaveMp4ToDrive = async (andUploadToYouTube = false) => {
     if (!driveAccessToken) {
       setStatusMessage('Connect Google Drive first to save MP4 files to Drive.');
@@ -912,8 +834,7 @@ export const ShortsStudioView: React.FC<ShortsStudioViewProps> = ({
     if (!hasDirectMp4Source) {
       setRealVideoGate({
         action: andUploadToYouTube ? 'drive-upload' : 'drive-save',
-        message:
-          'YouTube blocked direct server MP4 extraction for this link. Load a local or Google Drive MP4 first so only your genuine 9:16 Gemini-cropped video clip is saved to Google Drive.',
+        message: sourceIssue || SOURCE_REQUIRED,
       });
       return;
     }
@@ -934,8 +855,6 @@ export const ShortsStudioView: React.FC<ShortsStudioViewProps> = ({
         uploadedVideoEl: uploadedVideoRef.current,
         sourceVideoUrl: uploadedVideoUrl || undefined,
         hasUploadedVideo: true,
-        videoStartsAtClipStart,
-        maxDurationSec: Math.min(18, Math.max(6, Math.round(clipDuration))),
         onProgress: (stage) => {
           setPublishProgress(stage);
           setStatusMessage(stage);
@@ -949,11 +868,12 @@ export const ShortsStudioView: React.FC<ShortsStudioViewProps> = ({
         rendered.blob,
         rendered.mimeType,
         andUploadToYouTube
-          ? async (savedFile) => {
+          ? async () => {
               setIsPublishing(true);
               try {
-                const res = await onUploadDriveFileToYouTube(savedFile, {
-                  clip: draft,
+                const res = await onScheduleClip(draft, {
+                  publishNow: true,
+                  preRenderedVideo: { blob: rendered.blob, mimeType: rendered.mimeType },
                   privacyStatus: publishPrivacy,
                   stayInStudio: true,
                   onProgress: (stage) => {
@@ -990,8 +910,7 @@ export const ShortsStudioView: React.FC<ShortsStudioViewProps> = ({
     if (hasYouTubeToken && !hasDirectMp4Source) {
       setRealVideoGate({
         action: publishNow ? 'publish' : 'schedule',
-        message:
-          'YouTube blocked direct server MP4 extraction for this link. Load a local or Google Drive MP4 so ClipPulse uploads your real 9:16 Gemini-cropped clip instead of a placeholder.',
+        message: sourceIssue || SOURCE_REQUIRED,
       });
       return;
     }
@@ -1014,7 +933,6 @@ export const ShortsStudioView: React.FC<ShortsStudioViewProps> = ({
         uploadedVideoEl: uploadedVideoRef.current,
         sourceVideoUrl: uploadedVideoUrl || undefined,
         hasUploadedVideo: hasDirectMp4Source,
-        videoStartsAtClipStart,
         stayInStudio: true,
         onProgress: (stage) => {
           setPublishProgress(stage);
@@ -1158,7 +1076,7 @@ export const ShortsStudioView: React.FC<ShortsStudioViewProps> = ({
           {onQueueAllProjectClips && projectClips.length > 1 && (
             <button
               type="button"
-              disabled={isQueueingAll}
+              disabled={isQueueingAll || (hasYouTubeToken && !hasDirectMp4Source)}
               onClick={async () => {
                 setIsQueueingAll(true);
                 try {
@@ -1252,48 +1170,11 @@ export const ShortsStudioView: React.FC<ShortsStudioViewProps> = ({
           {/* Real Video Source / Google Drive MP4 / Local MP4 Bar */}
           <div className="w-full flex items-center justify-between gap-2 px-3 py-2 rounded-lg bg-zinc-950 border border-zinc-800/90 text-[11px]">
             <span className="text-zinc-300 truncate flex items-center gap-1.5">
-              {uploadedVideoUrl ? (
-                <>
-                  <span className="w-2 h-2 rounded-full bg-emerald-400 shrink-0" />
-                  <span className="truncate">
-                    {loadedFileName ? `${loadedFileName} · 9:16 MP4 active` : 'MP4 loaded · Multi-cut 9:16 crop active'}
-                  </span>
-                </>
-              ) : autoYoutubeClipUrl && videoLoadState === 'ready' ? (
-                <>
-                  <span className="w-2 h-2 rounded-full bg-emerald-400 shrink-0" />
-                  <span>
-                    YouTube Clip ({formatSeconds(draft.startTime)}–{formatSeconds(draft.endTime)}) · Smart 9:16 Crop
-                  </span>
-                </>
-              ) : videoLoadState === 'loading' ? (
-                <>
-                  <Loader2 className="w-3 h-3 text-violet-400 animate-spin shrink-0" />
-                  <span>
-                    Cutting {formatSeconds(draft.startTime)}–{formatSeconds(draft.endTime)} from YouTube...
-                  </span>
-                </>
-              ) : videoLoadState === 'fallback_embed' && activeProject.youtubeVideoId ? (
-                <>
-                  <span className="w-2 h-2 rounded-full bg-amber-400 shrink-0" />
-                  <span>
-                    YT Preview ({formatSeconds(draft.startTime)}–{formatSeconds(draft.endTime)}) · Load MP4 to render/upload
-                  </span>
-                </>
-              ) : (
-                <span>Load local MP4 or Drive MP4 to preview & render 9:16 Short</span>
-              )}
+              <span className={hasDirectMp4Source ? 'text-emerald-300' : 'text-amber-200'}>
+                {hasDirectMp4Source ? attached?.fileName + ' · Ready to render' : uploadedVideoUrl ? sourceIssue : 'Link preview only · Attach original'}
+              </span>
             </span>
             <div className="flex items-center gap-1.5 shrink-0">
-              {videoLoadState === 'fallback_embed' && (
-                <button
-                  type="button"
-                  onClick={() => setVideoRetryNonce((n) => n + 1)}
-                  className="px-2 py-1 rounded-md bg-zinc-800 hover:bg-zinc-700 text-zinc-200 font-semibold whitespace-nowrap cursor-pointer"
-                >
-                  Direct Cut
-                </button>
-              )}
               <button
                 type="button"
                 onClick={() => fileInputRef.current?.click()}
@@ -1366,13 +1247,16 @@ export const ShortsStudioView: React.FC<ShortsStudioViewProps> = ({
               playsInline: true,
               preload: 'auto' as const,
               onLoadedData: () => {
-                setVideoLoadState('ready');
+                const video = uploadedVideoRef.current;
+                if (video && uploadedVideoUrl && video.currentSrc === uploadedVideoUrl) {
+                  setDecoded({ url: uploadedVideoUrl, duration: video.videoWidth ? video.duration : 0 });
+                }
                 if (isPlaying && uploadedVideoRef.current) {
                   void uploadedVideoRef.current.play().catch(() => {});
                 }
               },
               onError: () => {
-                if (!uploadedVideoUrl) setVideoLoadState('fallback_embed');
+                if (uploadedVideoUrl) setDecoded({ url: uploadedVideoUrl, duration: 0 });
               },
             };
 
@@ -1484,16 +1368,16 @@ export const ShortsStudioView: React.FC<ShortsStudioViewProps> = ({
                       )
                     )}
 
-                    {/* Sleek extraction overlay while FFmpeg cuts the exact timestamp clip */}
+                    {/* Wait for the first decodable video frame */}
                     {videoLoadState === 'loading' && (
                       <div className="absolute inset-0 bg-zinc-950/85 backdrop-blur-sm flex flex-col items-center justify-center gap-3 px-6 text-center z-10">
                         <Loader2 className="w-7 h-7 text-violet-400 animate-spin" />
                         <div className="space-y-1">
                           <p className="text-xs font-bold text-white">
-                            Extracting {formatSeconds(draft.startTime)}–{formatSeconds(draft.endTime)} Clip
+                            Checking the original video
                           </p>
                           <p className="text-[11px] text-zinc-400 leading-relaxed">
-                            Trimming footage from YouTube & applying intelligent 9:16 subject crop...
+                            Checking playback and duration…
                           </p>
                         </div>
                       </div>
@@ -2032,7 +1916,7 @@ export const ShortsStudioView: React.FC<ShortsStudioViewProps> = ({
                       <button
                         type="button"
                         data-testid="ai-spotlight-btn"
-                        disabled={isAnalyzingSpotlight}
+                        disabled={isAnalyzingSpotlight || !hasDirectMp4Source}
                         onClick={() => void handleAnalyzeSpeakerSpotlight(false)}
                         className="h-8 px-3 rounded-lg bg-violet-600 hover:bg-violet-500 text-white text-xs font-semibold inline-flex items-center gap-1.5 transition-colors whitespace-nowrap cursor-pointer disabled:opacity-50"
                       >
@@ -2694,17 +2578,7 @@ export const ShortsStudioView: React.FC<ShortsStudioViewProps> = ({
               <div className="flex items-center gap-2 min-w-0">
                 <Video className="w-3.5 h-3.5 shrink-0" />
                 <span className="leading-snug">
-                  {hasDirectMp4Source ? (
-                    <>
-                      <strong className="text-white">Genuine 9:16 MP4 Ready:</strong> Exports a clean H.264/AAC
-                      .mp4 with your cropped footage, timed captions, upbeat music & automatic voice ducking.
-                    </>
-                  ) : (
-                    <>
-                      <strong className="text-white">MP4 & Google Drive Pipeline:</strong> Load a local MP4 or pick one
-                      from Google Drive to render a clean 9:16 .mp4 with upbeat music & ducking (zero screen capture).
-                    </>
-                  )}
+                  {hasDirectMp4Source ? 'Source ready in this tab. Keep the tab open during export.' : sourceIssue}
                 </span>
               </div>
             </div>
@@ -2795,7 +2669,7 @@ export const ShortsStudioView: React.FC<ShortsStudioViewProps> = ({
               </button>
             </div>
 
-            {/* Google Drive MP4 Round-Trip Bar */}
+            {/* Google Drive videos Bar */}
             <div
               data-testid="drive-mp4-roundtrip"
               className="p-3.5 rounded-lg bg-zinc-950 border border-zinc-800/90 space-y-3"
@@ -2804,10 +2678,10 @@ export const ShortsStudioView: React.FC<ShortsStudioViewProps> = ({
                 <div className="space-y-0.5">
                   <p className="text-xs font-semibold text-white flex items-center gap-1.5">
                     <FolderOpen className="w-3.5 h-3.5 text-emerald-400" />
-                    <span>Google Drive MP4 Round-Trip</span>
+                    <span>Google Drive videos</span>
                   </p>
                   <p className="text-[11px] text-zinc-400">
-                    Save generated .mp4 files directly to Google Drive, load Drive videos into Studio, or publish straight from Drive to YouTube.
+                    Use as source applies your edits. Upload whole file publishes a finished video without trimming or cropping.
                   </p>
                 </div>
 
@@ -2885,13 +2759,15 @@ export const ShortsStudioView: React.FC<ShortsStudioViewProps> = ({
                                   try {
                                     await onLoadDriveVideoToStudio(file);
                                     setShowDrivePicker(false);
+                                  } catch (err) {
+                                    setDrivePickerError(err instanceof Error ? err.message : 'Drive download failed.');
                                   } finally {
                                     setBusyDriveFileId(null);
                                   }
                                 }}
                                 className="h-7 px-2.5 rounded bg-zinc-800 hover:bg-zinc-700 text-zinc-100 text-[11px] font-medium cursor-pointer disabled:opacity-50"
                               >
-                                {isBusy ? 'Loading...' : 'Load in Studio'}
+                                {isBusy ? 'Loading...' : 'Use as source'}
                               </button>
                               <button
                                 type="button"
@@ -2930,7 +2806,7 @@ export const ShortsStudioView: React.FC<ShortsStudioViewProps> = ({
                                 }}
                                 className="h-7 px-2.5 rounded bg-violet-600 hover:bg-violet-500 text-white text-[11px] font-semibold cursor-pointer disabled:opacity-50"
                               >
-                                Upload to YouTube
+                                Upload whole file
                               </button>
                             </div>
                           </div>
@@ -3060,9 +2936,9 @@ export const ShortsStudioView: React.FC<ShortsStudioViewProps> = ({
                     <AlertCircle className="w-4 h-4 text-amber-400 shrink-0 mt-0.5" />
                     <div className="space-y-1">
                       <p className="font-semibold text-white">
-                        Load your raw MP4 so only the real 9:16 video clip is rendered &amp; uploaded
+                        Video source required
                       </p>
-                      <p className="leading-relaxed text-amber-200/90">{realVideoGate.message}</p>
+                      <p className="leading-relaxed text-amber-200/90">{sourceIssue || realVideoGate.message}</p>
                     </div>
                   </div>
                   <div className="flex flex-wrap items-center gap-2">
@@ -3159,7 +3035,9 @@ export const ShortsStudioView: React.FC<ShortsStudioViewProps> = ({
                       </p>
                       <p className="text-[11px] opacity-90">
                         {publishResult.mode === 'youtube'
-                          ? publishResult.privacy === 'public'
+                          ? publishResult.status === 'scheduled'
+                            ? 'Check your scheduled release in YouTube Studio.'
+                            : publishResult.privacy === 'public'
                             ? 'YouTube is processing your 9:16 Short. Open YouTube Studio to monitor HD processing or view it on Shorts.'
                             : `Uploaded as ${publishResult.privacy}. Open YouTube Studio to view it or switch visibility to Public.`
                           : 'Connect your YouTube channel above to upload real 9:16 videos directly to YouTube.'}

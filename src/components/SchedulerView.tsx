@@ -1,3 +1,4 @@
+import { localScheduleInput, SOURCE_REQUIRED } from '../utils/studioLogic';
 import React, { useRef, useState } from 'react';
 import {
   Calendar,
@@ -71,7 +72,7 @@ export const SchedulerView: React.FC<SchedulerViewProps> = ({
   const [privacyStatus, setPrivacyStatus] = useState<PrivacyStatus>('public');
   const [scheduledFor, setScheduledFor] = useState(() => {
     const d = new Date(Date.now() + 3 * 60 * 60 * 1000);
-    return d.toISOString().slice(0, 16);
+    return localScheduleInput(d);
   });
   const [expandedLogId, setExpandedLogId] = useState<string | null>(null);
   const [isSubmitting, setIsSubmitting] = useState(false);
@@ -134,6 +135,7 @@ export const SchedulerView: React.FC<SchedulerViewProps> = ({
   const handleQuickQueueSubmit = async (publishNow: boolean) => {
     const clip = selectedClip;
     if (!clip) return;
+    if (hasYouTubeToken && !attachedSource) { setSubmitError(SOURCE_REQUIRED); return; }
     setIsSubmitting(true);
     setSubmitError(null);
     setSubmitProgress(hasYouTubeToken ? 'Step 1/3 · Preparing real 9:16 MP4 for YouTube...' : 'Saving to Sandbox Preview...');
@@ -174,7 +176,7 @@ export const SchedulerView: React.FC<SchedulerViewProps> = ({
         <div className="space-y-1">
           <h2 className="text-xl font-bold text-white">Schedule & Auto-Post</h2>
           <p className="text-sm text-zinc-400">
-            Render copyright-safe 9:16 Shorts and upload directly to your YouTube channel via
+            Render 9:16 Shorts from your original videos and upload directly to your YouTube channel via
             YouTube Data API v3 resumable upload (
             <code className="font-mono text-xs text-zinc-200 bg-zinc-900 border border-zinc-800 px-1.5 py-0.5 rounded">
               videos.insert
@@ -245,12 +247,7 @@ export const SchedulerView: React.FC<SchedulerViewProps> = ({
               <span className="font-semibold text-white">
                 YouTube Connected ({connectedChannelTitle || 'Your Channel'}):{' '}
               </span>
-              Clicking <strong>Upload to YouTube</strong> renders your copyright-safe 9:16 video and
-              uploads it directly to YouTube. Choose <strong>Public</strong> to show it on your{' '}
-              <code className="font-mono text-[11px] text-emerald-100 bg-emerald-900/40 px-1 py-0.5 rounded">
-                /shorts
-              </code>{' '}
-              tab (Unlisted uploads appear only inside YouTube Studio).
+              Choose a source file and visibility before uploading. Check processing and release status in YouTube Studio.
             </div>
           </div>
         </div>
@@ -341,8 +338,8 @@ export const SchedulerView: React.FC<SchedulerViewProps> = ({
             <Video className={`w-3.5 h-3.5 shrink-0 ${attachedSource ? 'text-emerald-400' : 'text-zinc-400'}`} />
             <span className="truncate">
               {attachedSource
-                ? `Source MP4 attached: ${attachedSource.fileName} (ready for real 9:16 render & upload)`
-                : 'Uses direct YouTube MP4 extraction automatically, or attach a local / Google Drive MP4:'}
+                ? `Source MP4 attached: ${attachedSource.fileName} (this tab)`
+                : SOURCE_REQUIRED}
             </span>
           </div>
           <div className="flex items-center gap-2 shrink-0">
@@ -552,11 +549,17 @@ export const SchedulerView: React.FC<SchedulerViewProps> = ({
                       <span>{isExpanded ? 'Hide Payload' : 'API Payload'}</span>
                     </button>
 
-                    {(post.status !== 'published' || (!isRealYouTube && hasYouTubeToken)) && (
+                    {(!isRealYouTube && (post.status !== 'published' || hasYouTubeToken)) && (
                       <button
                         type="button"
                         disabled={isBusy}
                         onClick={async () => {
+                          if (hasYouTubeToken && !projectSourceVideos?.[post.projectId]) {
+                            setSelectedClipId(post.clipId);
+                            setSubmitError(SOURCE_REQUIRED);
+                            fileInputRef.current?.parentElement?.scrollIntoView({ block: 'center' });
+                            return;
+                          }
                           setPublishingPostId(post.id);
                           setSubmitError(null);
                           try {
