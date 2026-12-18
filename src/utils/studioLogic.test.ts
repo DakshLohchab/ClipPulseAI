@@ -536,3 +536,58 @@ test('computePreviewSeekTarget maps full videos cleanly and wraps short attached
   assert.equal(shortFile.targetSec, 6.2);
 });
 
+test('computeBudgetedTimeoutMs caps attempt timeouts and skips below 5000ms remaining', async () => {
+  const {
+    computeBudgetedTimeoutMs,
+    DISCOVER_SERVER_BUDGET_MS,
+    DISCOVER_CLIENT_TIMEOUT_MS,
+  } = await import('./studioLogic');
+
+  assert.equal(DISCOVER_CLIENT_TIMEOUT_MS > DISCOVER_SERVER_BUDGET_MS, true);
+  const start = 1_000_000;
+  const deadline = start + DISCOVER_SERVER_BUDGET_MS;
+
+  assert.equal(computeBudgetedTimeoutMs(deadline, 35000, start), 35000);
+  assert.equal(computeBudgetedTimeoutMs(deadline, 20000, start + 73000), 12000);
+  assert.equal(computeBudgetedTimeoutMs(deadline, 15000, start + 80000), 5000);
+  assert.equal(computeBudgetedTimeoutMs(deadline, 15000, start + 80001), null);
+  assert.equal(computeBudgetedTimeoutMs(deadline, 15000, deadline + 2000), null);
+});
+
+test('shouldRetryFastTransientDiscover retries only fast transient failures once', async () => {
+  const { shouldRetryFastTransientDiscover } = await import('./studioLogic');
+
+  // Fast 502/503/504 on attempt 0 triggers a retry with a fresh timeout
+  assert.equal(
+    shouldRetryFastTransientDiscover({ status: 502, hasClips: false, attemptIdx: 0, elapsedMs: 1200 }),
+    true
+  );
+  assert.equal(
+    shouldRetryFastTransientDiscover({ status: 503, hasClips: false, attemptIdx: 0, elapsedMs: 8000 }),
+    true
+  );
+  assert.equal(
+    shouldRetryFastTransientDiscover({ status: 504, hasClips: false, attemptIdx: 0, elapsedMs: 12000 }),
+    true
+  );
+
+  // Slow 502/504 after server budget exhaustion does NOT retry again
+  assert.equal(
+    shouldRetryFastTransientDiscover({ status: 504, hasClips: false, attemptIdx: 0, elapsedMs: 85000 }),
+    false
+  );
+
+  // Non-transient status or second attempt never retries
+  assert.equal(
+    shouldRetryFastTransientDiscover({ status: 429, hasClips: false, attemptIdx: 0, elapsedMs: 500 }),
+    false
+  );
+  assert.equal(
+    shouldRetryFastTransientDiscover({ status: 502, hasClips: false, attemptIdx: 1, elapsedMs: 500 }),
+    false
+  );
+  assert.equal(
+    shouldRetryFastTransientDiscover({ status: 200, hasClips: true, attemptIdx: 0, elapsedMs: 500 }),
+    false
+  );
+});

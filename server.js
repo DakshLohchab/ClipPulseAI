@@ -254,6 +254,7 @@ function validateJsonRpcRequest(payload) {
 // server.ts
 import {
   GoogleGenAI,
+  MediaProcessing,
   Modality,
   ThinkingLevel,
   Type
@@ -484,6 +485,15 @@ function hasYouTubeUploadScope(scopeString) {
   const scopes = String(scopeString || "").split(/\s+/).map((s) => s.trim()).filter(Boolean);
   return scopes.includes("https://www.googleapis.com/auth/youtube.upload") || scopes.includes("https://www.googleapis.com/auth/youtube") || scopes.includes("https://www.googleapis.com/auth/youtube.force-ssl");
 }
+var DISCOVER_SERVER_BUDGET_MS = 85e3;
+var DISCOVER_MIN_ATTEMPT_BUDGET_MS = 5e3;
+function computeBudgetedTimeoutMs(deadlineMs, preferredTimeoutMs, nowMs = Date.now(), minBudgetMs = DISCOVER_MIN_ATTEMPT_BUDGET_MS) {
+  const remainingMs = deadlineMs - nowMs;
+  if (!Number.isFinite(remainingMs) || remainingMs < minBudgetMs) {
+    return null;
+  }
+  return Math.min(preferredTimeoutMs, remainingMs);
+}
 
 // server.ts
 var __filename = fileURLToPath(import.meta.url);
@@ -587,14 +597,24 @@ function classifyGeminiError(err) {
     message: clean || "Unexpected Gemini API error occurred."
   };
 }
-async function withTimeout(fn, ms, label) {
+async function withTimeout(fn, ms, label, externalSignal) {
+  if (externalSignal?.aborted) {
+    throw externalSignal.reason instanceof Error ? externalSignal.reason : new DOMException(`${label} aborted.`, "AbortError");
+  }
   const controller = new AbortController();
   let timer;
+  let onExternalAbort;
   try {
     const work = typeof fn === "function" ? fn(controller.signal) : fn;
     return await Promise.race([
       work,
       new Promise((_, reject) => {
+        onExternalAbort = () => {
+          const abortErr = externalSignal?.reason instanceof Error ? externalSignal.reason : new DOMException(`${label} aborted.`, "AbortError");
+          controller.abort(abortErr);
+          reject(abortErr);
+        };
+        externalSignal?.addEventListener("abort", onExternalAbort, { once: true });
         timer = setTimeout(() => {
           const timeoutErr = new Error(`${label} timed out after ${Math.round(ms / 1e3)}s.`);
           controller.abort(timeoutErr);
@@ -604,6 +624,9 @@ async function withTimeout(fn, ms, label) {
     ]);
   } finally {
     if (timer) clearTimeout(timer);
+    if (externalSignal && onExternalAbort) {
+      externalSignal.removeEventListener("abort", onExternalAbort);
+    }
   }
 }
 function isRetryableGeminiError(err) {
@@ -1001,7 +1024,21 @@ async function startServer() {
     res.status(410).json({ available: false, reason: "Attach the original video in Studio." });
   });
   app.post("/api/clips/discover", async (req, res) => {
+    const clientAbort = new AbortController();
+    const onDisconnect = () => {
+      if (!res.writableEnded) {
+        clientAbort.abort(new DOMException("Client disconnected during clip discovery.", "AbortError"));
+      }
+    };
+    const onReqClose = () => {
+      if (!res.writableEnded && (!req.complete || req.destroyed || res.destroyed || req.socket?.destroyed)) {
+        onDisconnect();
+      }
+    };
+    res.on("close", onDisconnect);
+    req.on("close", onReqClose);
     try {
+      const deadline = Date.now() + DISCOVER_SERVER_BUDGET_MS;
       const {
         url,
         targetClipCount = 3,
@@ -1016,6 +1053,9 @@ async function startServer() {
       }
       const clipCount = Math.max(1, Math.min(10, Number(targetClipCount) || 3));
       const metadata = await fetchYouTubeMetadata(parsed.canonicalUrl, parsed.videoId);
+      if (clientAbort.signal.aborted) {
+        return;
+      }
       const ai = getAiClient();
       const [minDur, maxDur] = targetDurationRange === "15-30s" ? [15, 30] : targetDurationRange === "45-60s" ? [45, 58] : [30, 45];
       const defaultDur = Math.round((minDur + maxDur) / 2);
@@ -1076,30 +1116,53 @@ async function startServer() {
               fileData: {
                 fileUri: parsed.canonicalUrl,
                 mimeType: "video/mp4"
-              }
+              },
+              mediaProcessing: MediaProcessing.AGENTIC
             },
             { text: promptText }
           ]
         }
       ];
       const attempts = [
-        { model: "gemini-4-hydrogen", contents: multimodalContents, config: hydrogenSchemaConfig, timeoutMs: 75e3, isVideoGrounded: true },
-        { model: "gemini-4-hydrogen", contents: promptText, config: hydrogenSchemaConfig, timeoutMs: 45e3, isVideoGrounded: false },
-        { model: "gemini-3.5-flash-lite", contents: promptText, config: liteSchemaConfig, timeoutMs: 25e3, isVideoGrounded: false },
-        { model: "gemini-3.5-flash-lite", contents: promptText, config: lightweightJsonConfig, timeoutMs: 25e3, delayBeforeMs: 1e3, isVideoGrounded: false },
-        { model: "gemini-3.5-flash-lite", contents: compactPromptText, config: liteSchemaConfig, timeoutMs: 25e3, delayBeforeMs: 1800, isVideoGrounded: false },
-        { model: "gemini-3.5-flash-lite", contents: compactPromptText, config: lightweightJsonConfig, timeoutMs: 25e3, delayBeforeMs: 2200, isVideoGrounded: false }
+        { model: "gemini-4-hydrogen", contents: multimodalContents, config: hydrogenSchemaConfig, timeoutMs: 35e3, isVideoGrounded: true },
+        { model: "gemini-4-hydrogen", contents: promptText, config: hydrogenSchemaConfig, timeoutMs: 2e4, isVideoGrounded: false },
+        { model: "gemini-3.5-flash-lite", contents: promptText, config: liteSchemaConfig, timeoutMs: 15e3, isVideoGrounded: false },
+        { model: "gemini-3.5-flash-lite", contents: compactPromptText, config: lightweightJsonConfig, timeoutMs: 15e3, delayBeforeMs: 500, isVideoGrounded: false }
       ];
+      const waitWithAbort = (ms) => new Promise((resolve) => {
+        if (clientAbort.signal.aborted || ms <= 0) {
+          resolve();
+          return;
+        }
+        const timer = setTimeout(() => {
+          clientAbort.signal.removeEventListener("abort", onAbort);
+          resolve();
+        }, ms);
+        const onAbort = () => {
+          clearTimeout(timer);
+          resolve();
+        };
+        clientAbort.signal.addEventListener("abort", onAbort, { once: true });
+      });
       let modelUsed = "gemini-4-hydrogen";
       let groundedInVideo = false;
       let lastError = null;
       const unavailableModels = /* @__PURE__ */ new Set();
       const rawClips = [];
       for (const attempt of attempts) {
+        if (clientAbort.signal.aborted) break;
         if (unavailableModels.has(attempt.model)) continue;
+        const budgetBeforeDelay = computeBudgetedTimeoutMs(deadline, attempt.timeoutMs);
+        if (budgetBeforeDelay === null) break;
         if (attempt.delayBeforeMs) {
-          await new Promise((resolve) => setTimeout(resolve, attempt.delayBeforeMs));
+          const safeDelay = Math.min(attempt.delayBeforeMs, Math.max(0, deadline - Date.now() - 5e3));
+          if (safeDelay > 0) {
+            await waitWithAbort(safeDelay);
+          }
+          if (clientAbort.signal.aborted) break;
         }
+        const attemptTimeoutMs = computeBudgetedTimeoutMs(deadline, attempt.timeoutMs);
+        if (attemptTimeoutMs === null) break;
         try {
           const candidateRes = await withTimeout(
             (abortSignal) => ai.models.generateContent({
@@ -1107,8 +1170,9 @@ async function startServer() {
               contents: attempt.contents,
               config: { ...attempt.config, abortSignal }
             }),
-            attempt.timeoutMs,
-            `Clip discovery (${attempt.model})`
+            attemptTimeoutMs,
+            `Clip discovery (${attempt.model})`,
+            clientAbort.signal
           );
           const extracted = extractClipObjectsFromModelText(candidateRes.text);
           if (extracted.length > 0) {
@@ -1121,6 +1185,7 @@ async function startServer() {
             `Clip discovery (${attempt.model}) returned empty or unparseable clip JSON.`
           );
         } catch (err) {
+          if (clientAbort.signal.aborted) break;
           lastError = err;
           const lower = extractCleanErrorMessage(err).toLowerCase();
           const isModelNotFound = /\b404\b/.test(lower) || lower.includes("not_found");
@@ -1133,7 +1198,14 @@ async function startServer() {
           }
         }
       }
-      if (rawClips.length > 0 && rawClips.length < clipCount) {
+      if (clientAbort.signal.aborted) {
+        if (!res.headersSent && !res.writableEnded) {
+          return res.status(499).end();
+        }
+        return;
+      }
+      const topUpTimeoutMs = computeBudgetedTimeoutMs(deadline, 2e4);
+      if (rawClips.length > 0 && rawClips.length < clipCount && topUpTimeoutMs !== null && !clientAbort.signal.aborted) {
         const missing = clipCount - rawClips.length;
         const usedTitles = rawClips.map((c) => String(c.title || "")).filter(Boolean);
         const remainingWindows = Array.from({ length: missing }, (_, idx) => {
@@ -1158,7 +1230,8 @@ ${remainingWindows}`,
                 fileData: {
                   fileUri: parsed.canonicalUrl,
                   mimeType: "video/mp4"
-                }
+                },
+                mediaProcessing: MediaProcessing.AGENTIC
               },
               { text: topUpPrompt }
             ]
@@ -1178,13 +1251,20 @@ ${remainingWindows}`,
                 abortSignal
               }
             }),
-            25e3,
-            `Clip discovery top-up (${topUpModel})`
+            topUpTimeoutMs,
+            `Clip discovery top-up (${topUpModel})`,
+            clientAbort.signal
           );
           const extraClips = extractClipObjectsFromModelText(topUpRes.text);
           rawClips.push(...extraClips);
         } catch {
         }
+      }
+      if (clientAbort.signal.aborted) {
+        if (!res.headersSent && !res.writableEnded) {
+          return res.status(499).end();
+        }
+        return;
       }
       if (rawClips.length === 0) {
         if (lastError) {
@@ -1290,8 +1370,17 @@ ${remainingWindows}`,
         clips
       });
     } catch (err) {
+      if (clientAbort.signal.aborted) {
+        if (!res.headersSent && !res.writableEnded) {
+          return res.status(499).end();
+        }
+        return;
+      }
       const classified = classifyGeminiError(err);
       return res.status(classified.status).json({ error: classified.message, code: classified.code });
+    } finally {
+      res.off("close", onDisconnect);
+      req.off("close", onReqClose);
     }
   });
   app.post("/api/clips/regenerate-hook", async (req, res) => {

@@ -59,10 +59,12 @@ import { SchedulerView } from './components/SchedulerView';
 import { DriveAssetsView } from './components/DriveAssetsView';
 import { SettingsView } from './components/SettingsView';
 import {
+  DISCOVER_CLIENT_TIMEOUT_MS,
   applyCopyrightSafeMetadata,
   loadClipStudioPrefs,
   normalizeGeneratedClip,
   parseYouTubeUrl,
+  shouldRetryFastTransientDiscover,
   saveClipStudioPrefs,
 } from './utils/studioLogic';
 import {
@@ -519,11 +521,9 @@ export default function App() {
       }
       advanceStep(0);
 
-      // Step 2-4: Server-side Gemini Structured Clip Discovery with automatic transient retry
+      // Step 2-4: Server-side Gemini Structured Clip Discovery with fresh 120s AbortController per fast transient retry
       const progressTimer = window.setTimeout(() => advanceStep(1), 1100);
       const progressTimer2 = window.setTimeout(() => advanceStep(2), 2600);
-      const controller = new AbortController();
-      const abortTimer = window.setTimeout(() => controller.abort(), 90000);
 
       type DiscoverPayload = {
         error?: string;
@@ -545,30 +545,45 @@ export default function App() {
           if (attemptIdx > 0) {
             await new Promise((r) => window.setTimeout(r, 1500));
           }
-          discoverRes = await fetch('/api/clips/discover', {
-            method: 'POST',
-            headers: { 'Content-Type': 'application/json' },
-            signal: controller.signal,
-            body: JSON.stringify({
-              url: params.url,
-              targetClipCount: params.targetClipCount,
-              targetDurationRange: params.targetDurationRange,
-              nicheTone: params.nicheTone,
-              brandVoicePrompt: settings.brandVoicePrompt,
-              defaultCaptionPreset: settings.defaultCaptionPreset,
-            }),
-          });
+          const attemptController = new AbortController();
+          const abortTimer = window.setTimeout(
+            () => attemptController.abort(),
+            DISCOVER_CLIENT_TIMEOUT_MS
+          );
+          const attemptStart = Date.now();
+          try {
+            discoverRes = await fetch('/api/clips/discover', {
+              method: 'POST',
+              headers: { 'Content-Type': 'application/json' },
+              signal: attemptController.signal,
+              body: JSON.stringify({
+                url: params.url,
+                targetClipCount: params.targetClipCount,
+                targetDurationRange: params.targetDurationRange,
+                nicheTone: params.nicheTone,
+                brandVoicePrompt: settings.brandVoicePrompt,
+                defaultCaptionPreset: settings.defaultCaptionPreset,
+              }),
+            });
+          } finally {
+            window.clearTimeout(abortTimer);
+          }
           discoverData = (await discoverRes.json().catch(() => null)) as DiscoverPayload | null;
           const hasClips =
             discoverRes.ok &&
             Boolean(discoverData && Array.isArray(discoverData.clips) && discoverData.clips.length > 0);
           if (hasClips) break;
-          const isTransient =
-            discoverRes.status === 502 ||
-            discoverRes.status === 503 ||
-            discoverRes.status === 504 ||
-            (discoverRes.ok && !hasClips);
-          if (!isTransient) break;
+          const elapsedMs = Date.now() - attemptStart;
+          if (
+            !shouldRetryFastTransientDiscover({
+              status: discoverRes.status,
+              hasClips,
+              attemptIdx,
+              elapsedMs,
+            })
+          ) {
+            break;
+          }
         }
       } catch (fetchErr) {
         if (fetchErr instanceof DOMException && fetchErr.name === 'AbortError') {
@@ -580,7 +595,6 @@ export default function App() {
       } finally {
         window.clearTimeout(progressTimer);
         window.clearTimeout(progressTimer2);
-        window.clearTimeout(abortTimer);
       }
 
       if (!discoverRes || !discoverRes.ok) {
@@ -715,8 +729,6 @@ export default function App() {
         thumbnailUrl: metaData.thumbnailUrl,
       });
 
-      const controller = new AbortController();
-      const abortTimer = window.setTimeout(() => controller.abort(), 90000);
       type BatchDiscoverPayload = {
         error?: string;
         clips?: Partial<GeneratedClip>[];
@@ -736,33 +748,53 @@ export default function App() {
           if (attemptIdx > 0) {
             await new Promise((r) => window.setTimeout(r, 1500));
           }
-          discoverRes = await fetch('/api/clips/discover', {
-            method: 'POST',
-            headers: { 'Content-Type': 'application/json' },
-            signal: controller.signal,
-            body: JSON.stringify({
-              url: item.url,
-              targetClipCount: cfg.targetClipCount,
-              targetDurationRange: cfg.targetDurationRange,
-              nicheTone: cfg.nicheTone,
-              brandVoicePrompt: settings.brandVoicePrompt,
-              defaultCaptionPreset: settings.defaultCaptionPreset,
-            }),
-          });
+          const attemptController = new AbortController();
+          const abortTimer = window.setTimeout(
+            () => attemptController.abort(),
+            DISCOVER_CLIENT_TIMEOUT_MS
+          );
+          const attemptStart = Date.now();
+          try {
+            discoverRes = await fetch('/api/clips/discover', {
+              method: 'POST',
+              headers: { 'Content-Type': 'application/json' },
+              signal: attemptController.signal,
+              body: JSON.stringify({
+                url: item.url,
+                targetClipCount: cfg.targetClipCount,
+                targetDurationRange: cfg.targetDurationRange,
+                nicheTone: cfg.nicheTone,
+                brandVoicePrompt: settings.brandVoicePrompt,
+                defaultCaptionPreset: settings.defaultCaptionPreset,
+              }),
+            });
+          } finally {
+            window.clearTimeout(abortTimer);
+          }
           discoverData = (await discoverRes.json().catch(() => null)) as BatchDiscoverPayload | null;
           const hasClips =
             discoverRes.ok &&
             Boolean(discoverData && Array.isArray(discoverData.clips) && discoverData.clips.length > 0);
           if (hasClips) break;
-          const isTransient =
-            discoverRes.status === 502 ||
-            discoverRes.status === 503 ||
-            discoverRes.status === 504 ||
-            (discoverRes.ok && !hasClips);
-          if (!isTransient) break;
+          const elapsedMs = Date.now() - attemptStart;
+          if (
+            !shouldRetryFastTransientDiscover({
+              status: discoverRes.status,
+              hasClips,
+              attemptIdx,
+              elapsedMs,
+            })
+          ) {
+            break;
+          }
         }
-      } finally {
-        window.clearTimeout(abortTimer);
+      } catch (fetchErr) {
+        if (fetchErr instanceof DOMException && fetchErr.name === 'AbortError') {
+          throw new Error(
+            'Clip generation took longer than expected. Please retry this queued video.'
+          );
+        }
+        throw fetchErr;
       }
 
       if (!discoverRes || !discoverRes.ok) {

@@ -1320,3 +1320,46 @@ export function computePreviewSeekTarget(params: {
   };
 }
 
+export const DISCOVER_SERVER_BUDGET_MS = 85000;
+export const DISCOVER_MIN_ATTEMPT_BUDGET_MS = 5000;
+export const DISCOVER_CLIENT_TIMEOUT_MS = 120000;
+export const DISCOVER_FAST_RETRY_THRESHOLD_MS = 45000;
+
+/**
+ * Computes the remaining wall-clock budget for a server discovery attempt.
+ * Returns null when fewer than `minBudgetMs` remain so slow/near-expired stages are skipped.
+ */
+export function computeBudgetedTimeoutMs(
+  deadlineMs: number,
+  preferredTimeoutMs: number,
+  nowMs: number = Date.now(),
+  minBudgetMs: number = DISCOVER_MIN_ATTEMPT_BUDGET_MS
+): number | null {
+  const remainingMs = deadlineMs - nowMs;
+  if (!Number.isFinite(remainingMs) || remainingMs < minBudgetMs) {
+    return null;
+  }
+  return Math.min(preferredTimeoutMs, remainingMs);
+}
+
+/**
+ * Retries a failed clip discovery HTTP response only when the previous attempt failed quickly
+ * with a transient upstream status (502/503/504) or empty 2xx payload.
+ */
+export function shouldRetryFastTransientDiscover(params: {
+  status: number;
+  hasClips: boolean;
+  attemptIdx: number;
+  elapsedMs: number;
+  fastFailureCutoffMs?: number;
+}): boolean {
+  if (params.attemptIdx > 0 || params.hasClips) return false;
+  const isTransient =
+    params.status === 502 ||
+    params.status === 503 ||
+    params.status === 504 ||
+    (params.status >= 200 && params.status < 300 && !params.hasClips);
+  if (!isTransient) return false;
+  const cutoff = params.fastFailureCutoffMs ?? DISCOVER_FAST_RETRY_THRESHOLD_MS;
+  return params.elapsedMs < cutoff;
+}
