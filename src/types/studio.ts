@@ -193,6 +193,7 @@ export interface UserProfileSettings {
   preferredPostingTime: string;
   defaultCaptionPreset: CaptionStylePreset;
   brandVoicePrompt: string;
+  n8nWebhookUrl?: string;
   createdAt?: string;
   updatedAt?: string;
 }

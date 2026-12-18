@@ -84,6 +84,7 @@ import { renderVerticalShortVideo } from './utils/videoRenderer';
 import type { RenderProgressEvent } from './utils/renderProgress';
 import type { ColabBridgeStatus } from './utils/colabMcpBridge';
 import { fetchColabBridgeStatus, getPreferColabGpu } from './utils/colabClient';
+import { loadN8nWebhookUrl, saveN8nWebhookUrl } from './utils/n8nBridge';
 
 const TEST_STORAGE_KEY = 'clippulse_test_workspace_v1';
 
@@ -102,6 +103,7 @@ const DEFAULT_SETTINGS: UserProfileSettings = {
   defaultCaptionPreset: 'bold-yellow',
   brandVoicePrompt:
     'Sharp, high-retention creator voice. Lead with quantified curiosity hooks, crisp pacing, and zero filler greetings.',
+  n8nWebhookUrl: loadN8nWebhookUrl(),
 };
 
 const SECTION_LABELS: Record<NavSection, string> = {
@@ -272,7 +274,15 @@ export default function App() {
           setProjects(safeProjects);
           setClips(safeClips);
           setPosts(safePosts);
-          if (parsed.settings) setSettings({ ...DEFAULT_SETTINGS, ...parsed.settings });
+          const resolvedWebhook = parsed.settings?.n8nWebhookUrl ?? loadN8nWebhookUrl();
+          if (resolvedWebhook) {
+            saveN8nWebhookUrl(resolvedWebhook);
+          }
+          setSettings({
+            ...DEFAULT_SETTINGS,
+            ...(parsed.settings || {}),
+            n8nWebhookUrl: resolvedWebhook,
+          });
           setSelectedProjectId(safeProjects[0]?.id ?? null);
           setSelectedClipId(safeClips[0]?.id ?? null);
           return;
@@ -285,7 +295,7 @@ export default function App() {
     setProjects(seed.projects);
     setClips(seed.clips);
     setPosts(seed.posts);
-    setSettings(DEFAULT_SETTINGS);
+    setSettings({ ...DEFAULT_SETTINGS, n8nWebhookUrl: loadN8nWebhookUrl() });
     setSelectedProjectId(seed.projects[0]?.id ?? null);
     setSelectedClipId(seed.clips[0]?.id ?? null);
   };
@@ -324,8 +334,9 @@ export default function App() {
         void (async () => {
           try {
             const loadedProfile = await loadUserProfile(user.uid);
+            const savedWebhook = loadN8nWebhookUrl();
             if (loadedProfile) {
-              setSettings(loadedProfile);
+              setSettings({ ...loadedProfile, n8nWebhookUrl: savedWebhook });
               setProfileExistsInFirestore(true);
             } else {
               const initialProfile: UserProfileSettings = {
@@ -337,6 +348,7 @@ export default function App() {
                 youtubeChannelTitle: `${user.displayName || 'Creator'} Channel`,
                 youtubeConnected: Boolean(getCachedYouTubeToken()),
                 testMode: !getCachedYouTubeToken(),
+                n8nWebhookUrl: savedWebhook,
               };
               setSettings(initialProfile);
               if (user.emailVerified) {
@@ -661,7 +673,7 @@ export default function App() {
       if (canWriteFirestore) {
         void (async () => {
           try {
-            await saveProjectToFirestore(newProject);
+            await saveProjectToFirestore(newProject, false);
             await Promise.all(returnedClips.map((c) => saveClipToFirestore(c, false)));
           } catch (fsErr) {
             console.error('Background Firestore save warning:', fsErr);
@@ -865,7 +877,7 @@ export default function App() {
       if (canWriteFirestore) {
         void (async () => {
           try {
-            await saveProjectToFirestore(newProject);
+            await saveProjectToFirestore(newProject, false);
             await Promise.all(returnedClips.map((c) => saveClipToFirestore(c, false)));
           } catch (fsErr) {
             console.error('Background batch Firestore save warning:', fsErr);
@@ -1621,7 +1633,7 @@ export default function App() {
 
       if (canWriteFirestore) {
         void Promise.all([
-          saveScheduledPostToFirestore(newPost),
+          saveScheduledPostToFirestore(newPost, false),
           saveClipToFirestore(updatedClip, true),
         ]).catch((err) => console.error('Background publish Firestore sync warning:', err));
       }
@@ -1768,7 +1780,7 @@ export default function App() {
       };
       setPosts((prev) => prev.map((p) => (p.id === post.id ? updatedPost : p)));
       if (canWriteFirestore) {
-        void saveScheduledPostToFirestore(updatedPost).catch(() => {});
+        void saveScheduledPostToFirestore(updatedPost, true).catch(() => {});
       }
 
       if (clip) {
@@ -2064,9 +2076,15 @@ export default function App() {
   };
 
   const handleSaveSettings = async (updated: UserProfileSettings) => {
-    setSettings(updated);
+    const cleanWebhook = (updated.n8nWebhookUrl || '').trim();
+    saveN8nWebhookUrl(cleanWebhook);
+    const nextSettings: UserProfileSettings = {
+      ...updated,
+      n8nWebhookUrl: cleanWebhook,
+    };
+    setSettings(nextSettings);
     if (canWriteFirestore && firebaseUser) {
-      await saveUserProfile(firebaseUser.uid, updated, profileExistsInFirestore);
+      await saveUserProfile(firebaseUser.uid, nextSettings, profileExistsInFirestore);
       setProfileExistsInFirestore(true);
     }
   };
@@ -2344,6 +2362,7 @@ export default function App() {
               selectedProjectId={selectedProjectId}
               selectedClipId={selectedClipId}
               brandVoicePrompt={settings.brandVoicePrompt}
+              n8nWebhookUrl={settings.n8nWebhookUrl}
               hasYouTubeToken={Boolean(youtubeToken)}
               driveAccessToken={driveToken}
               driveRefreshNonce={driveRefreshNonce}
@@ -2402,6 +2421,7 @@ export default function App() {
             <DriveAssetsView
               driveAccessToken={driveToken}
               hasYouTubeToken={Boolean(youtubeToken)}
+              n8nWebhookUrl={settings.n8nWebhookUrl}
               clips={clips}
               projects={projects}
               activeClipId={selectedClipId}

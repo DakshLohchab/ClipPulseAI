@@ -1,11 +1,12 @@
 // src/utils/resumableUpload.ts
 var CHUNK_BYTES = 1024 * 1024;
-function validUploadRange(range, length) {
+var DRIVE_CHUNK_BYTES = 2 * 1024 * 1024;
+function validUploadRange(range, length, maxChunkBytes = CHUNK_BYTES) {
   const match = /^bytes (?:(\d+)-(\d+)|\*)\/(\d+)$/.exec(range);
   if (!match || !Number.isSafeInteger(+match[3]) || +match[3] < 1) return false;
   if (!match[1]) return length === 0;
   const start = +match[1], end = +match[2], total = +match[3];
-  return start <= end && end < total && end - start + 1 === length && (length === CHUNK_BYTES || length <= CHUNK_BYTES && end + 1 === total);
+  return start <= end && end < total && end - start + 1 === length && (length === maxChunkBytes || length <= maxChunkBytes && end + 1 === total);
 }
 function confirmedBytes(range) {
   if (!range) return 0;
@@ -19,12 +20,129 @@ import "dotenv/config";
 import express from "express";
 import http from "http";
 import crypto from "crypto";
+import dns from "dns/promises";
 import path from "path";
 import fs from "fs";
 import os from "os";
 import { spawn } from "child_process";
 import { fileURLToPath } from "url";
 import { WebSocketServer, WebSocket } from "ws";
+
+// src/utils/n8nBridge.ts
+function isAllowedDriveUploadUrl(candidate) {
+  if (!candidate || !candidate.startsWith("https://www.googleapis.com/upload/drive/")) {
+    return false;
+  }
+  try {
+    const parsed = new URL(candidate);
+    return parsed.protocol === "https:" && parsed.hostname === "www.googleapis.com" && !parsed.username && !parsed.password && !parsed.port && parsed.pathname.startsWith("/upload/drive/");
+  } catch {
+    return false;
+  }
+}
+function isBlockedIpAddress(rawHost) {
+  const host = rawHost.trim().toLowerCase().replace(/^\[|\]$/g, "");
+  if (!host) return true;
+  const ipv4Match = /^(\d{1,3})\.(\d{1,3})\.(\d{1,3})\.(\d{1,3})$/.exec(host);
+  if (ipv4Match) {
+    const [a, b, c, d] = ipv4Match.slice(1).map(Number);
+    if ([a, b, c, d].some((n) => n < 0 || n > 255)) return true;
+    if (a === 0) return true;
+    if (a === 10) return true;
+    if (a === 100 && b >= 64 && b <= 127) return true;
+    if (a === 127) return true;
+    if (a === 169 && b === 254) return true;
+    if (a === 172 && b >= 16 && b <= 31) return true;
+    if (a === 192 && b === 168) return true;
+    if (a >= 224) return true;
+    return false;
+  }
+  if (host.includes(":")) {
+    const compact = host.replace(/^0+:0+:0+:0+:0+:0+:0+:/, "::");
+    if (host === "::" || host === "::1" || compact === "::1" || compact === "::0" || /^0(:0)*$/.test(host)) {
+      return true;
+    }
+    if (host.startsWith("::ffff:") || host.startsWith("0:0:0:0:0:ffff:")) {
+      const tail = host.split(":").slice(-2);
+      const lastPart = host.slice(host.lastIndexOf(":") + 1);
+      if (lastPart.includes(".") && isBlockedIpAddress(lastPart)) {
+        return true;
+      }
+      if (tail.length === 2 && /^[0-9a-f]{1,4}$/i.test(tail[0]) && /^[0-9a-f]{1,4}$/i.test(tail[1])) {
+        const hi = parseInt(tail[0], 16);
+        const lo = parseInt(tail[1], 16);
+        const v4 = `${hi >> 8 & 255}.${hi & 255}.${lo >> 8 & 255}.${lo & 255}`;
+        return isBlockedIpAddress(v4);
+      }
+      return true;
+    }
+    if (/^f[cd][0-9a-f]{2}:/i.test(host) || /^f[cd][0-9a-f]{0,2}:/i.test(host)) return true;
+    if (/^fe[89ab][0-9a-f]:/i.test(host)) return true;
+    if (/^ff[0-9a-f]{2}:/i.test(host)) return true;
+    return false;
+  }
+  return false;
+}
+function validateN8nWebhookUrl(rawUrl, options = {}) {
+  const trimmed = String(rawUrl || "").trim();
+  if (!trimmed) {
+    return { valid: false, error: "n8n Webhook URL is required." };
+  }
+  let parsed;
+  try {
+    parsed = new URL(trimmed);
+  } catch {
+    return { valid: false, error: "Enter a valid https:// n8n webhook URL." };
+  }
+  if (parsed.username || parsed.password) {
+    return { valid: false, error: "Webhook URL must not contain embedded credentials." };
+  }
+  const host = parsed.hostname.toLowerCase().replace(/^\[|\]$/g, "");
+  const isProd = Boolean(options.isProd);
+  const isExplicitLocalhost = host === "localhost";
+  if (isExplicitLocalhost) {
+    if (isProd) {
+      return { valid: false, error: "Localhost webhook URLs are not allowed in production." };
+    }
+    if (parsed.protocol !== "https:" && parsed.protocol !== "http:") {
+      return { valid: false, error: "Webhook URL must use https:// (or http://localhost in development)." };
+    }
+    return { valid: true, normalizedUrl: parsed.toString() };
+  }
+  if (parsed.protocol !== "https:") {
+    return { valid: false, error: "Webhook URL must start with https://." };
+  }
+  if (host.endsWith(".localhost") || host.endsWith(".local") || host.endsWith(".internal") || host === "metadata.google.internal" || isBlockedIpAddress(host)) {
+    return { valid: false, error: "Private, loopback, and internal webhook addresses are blocked." };
+  }
+  return { valid: true, normalizedUrl: parsed.toString() };
+}
+function buildN8nWebhookPayload(params) {
+  const privacy = params.privacyStatus === "private" || params.privacyStatus === "unlisted" || params.privacyStatus === "public" ? params.privacyStatus : "public";
+  const mappedClips = (Array.isArray(params.clips) ? params.clips : []).map(
+    (clip) => ({
+      title: String(clip.title || "Untitled Short #Shorts").trim(),
+      description: String(clip.description || ""),
+      hashtags: Array.isArray(clip.hashtags) ? clip.hashtags.map((t) => String(t || "").trim()).filter(Boolean) : ["#Shorts"],
+      startTime: Number(clip.startTime) || 0,
+      endTime: Number(clip.endTime) || 30,
+      hookOverlay: String(clip.hookOverlay || ""),
+      captions: Array.isArray(clip.captions) ? clip.captions.map((c) => ({
+        start: Number(c.start) || 0,
+        end: Number(c.end) || 0,
+        text: String(c.text || ""),
+        ...c.highlightWord ? { highlightWord: String(c.highlightWord) } : {}
+      })) : []
+    })
+  );
+  return {
+    youtubeUrl: String(params.project?.youtubeUrl || ""),
+    videoId: String(params.project?.youtubeVideoId || ""),
+    title: String(params.project?.title || mappedClips[0]?.title || "ClipPulse AI Project"),
+    privacyStatus: privacy,
+    clips: mappedClips
+  };
+}
 
 // src/utils/colabMcpBridge.ts
 var MCP_PROTOCOL_VERSION = "2025-03-26";
@@ -999,6 +1117,13 @@ async function startServer() {
       return authHeader;
     }
     return null;
+  };
+  const extractDriveBearerAuth = (req) => {
+    const driveHeader = String(req.headers["x-drive-access-token"] || "").trim();
+    if (driveHeader) {
+      return driveHeader.startsWith("Bearer ") ? driveHeader : `Bearer ${driveHeader}`;
+    }
+    return extractGoogleBearerAuth(req);
   };
   app.get("/api/youtube/channel", async (req, res) => {
     const token = extractGoogleBearerAuth(req);
@@ -2206,6 +2331,216 @@ ${query.trim()}`
     } catch (err) {
       return res.status(500).json({
         error: err instanceof Error ? err.message : "Google Drive export failed."
+      });
+    }
+  });
+  app.post("/api/drive/upload/init", async (req, res) => {
+    res.set("Cache-Control", "no-store");
+    const token = extractDriveBearerAuth(req);
+    if (!token) {
+      return res.status(401).json({ error: "Google Drive access token required." });
+    }
+    try {
+      const {
+        fileName = "ClipPulse_Short.mp4",
+        mimeType = "video/mp4",
+        fileSize
+      } = req.body || {};
+      const byteLength = Number(fileSize);
+      if (!Number.isSafeInteger(byteLength) || byteLength < 1) {
+        return res.status(400).json({ error: "A valid non-empty fileSize is required." });
+      }
+      const cleanMime = String(mimeType || "video/mp4").split(";")[0].trim() || "video/mp4";
+      const safeName = String(fileName || "ClipPulse_Short.mp4").trim().slice(0, 140) || "ClipPulse_Short.mp4";
+      const initRes = await fetch(
+        "https://www.googleapis.com/upload/drive/v3/files?uploadType=resumable&fields=id,name,mimeType,size,webViewLink,modifiedTime",
+        {
+          method: "POST",
+          redirect: "manual",
+          headers: {
+            Authorization: token,
+            "Content-Type": "application/json; charset=UTF-8",
+            "X-Upload-Content-Type": cleanMime,
+            "X-Upload-Content-Length": String(byteLength)
+          },
+          body: JSON.stringify({ name: safeName, mimeType: cleanMime }),
+          signal: AbortSignal.timeout(25e3)
+        }
+      );
+      if (initRes.status === 401) {
+        return res.status(401).json({
+          error: 'Your Google Drive session expired. Click "Connect Google Drive" again and retry.'
+        });
+      }
+      const uploadSessionUrl = initRes.headers.get("location") || "";
+      if (!initRes.ok) {
+        const rawErr = await initRes.text().catch(() => "");
+        let msg = "";
+        try {
+          msg = JSON.parse(rawErr)?.error?.message || "";
+        } catch {
+          msg = rawErr.slice(0, 220);
+        }
+        return res.status(initRes.status).json({
+          error: msg || `Failed to start Google Drive upload session (HTTP ${initRes.status}).`
+        });
+      }
+      if (!isAllowedDriveUploadUrl(uploadSessionUrl)) {
+        return res.status(502).json({
+          error: "Google Drive did not return a valid resumable upload Location URL."
+        });
+      }
+      return res.json({ uploadSessionUrl });
+    } catch (err) {
+      return res.status(500).json({
+        error: err instanceof Error ? err.message : "Failed to initialize Google Drive upload."
+      });
+    }
+  });
+  app.post(
+    "/api/drive/upload/chunk",
+    express.raw({ type: "*/*", limit: "6mb" }),
+    async (req, res) => {
+      res.set("Cache-Control", "no-store");
+      const token = extractDriveBearerAuth(req);
+      if (!token) {
+        return res.status(401).json({ error: "Google Drive access token required." });
+      }
+      try {
+        const uploadSessionUrl = String(req.headers["x-upload-session-url"] || "").trim();
+        const range = String(req.headers["x-upload-range"] || "").trim();
+        const cleanMime = String(req.headers["x-video-mime-type"] || "video/mp4").split(";")[0].trim() || "video/mp4";
+        if (!isAllowedDriveUploadUrl(uploadSessionUrl)) {
+          return res.status(400).json({ error: "Invalid Google Drive resumable upload session URL." });
+        }
+        const chunkBuffer = Buffer.isBuffer(req.body) ? req.body : Buffer.alloc(0);
+        if (range ? !validUploadRange(range, chunkBuffer.length, 6 * 1024 * 1024) : chunkBuffer.length < 1) {
+          return res.status(400).json({ error: "Invalid Drive upload chunk payload or byte range." });
+        }
+        const uploadRes = await fetch(uploadSessionUrl, {
+          method: "PUT",
+          redirect: "manual",
+          headers: {
+            Authorization: token,
+            "Content-Type": cleanMime,
+            "Content-Length": String(chunkBuffer.length),
+            ...range ? { "Content-Range": range } : {}
+          },
+          body: new Uint8Array(chunkBuffer),
+          signal: AbortSignal.timeout(9e4)
+        });
+        const retryAfter = uploadRes.headers.get("retry-after");
+        if (retryAfter) res.set("Retry-After", retryAfter);
+        if (uploadRes.status === 308) {
+          return res.json({
+            done: false,
+            nextOffset: confirmedBytes(uploadRes.headers.get("range"))
+          });
+        }
+        if (uploadRes.status === 401) {
+          return res.status(401).json({
+            error: 'Your Google Drive session expired. Click "Connect Google Drive" again and retry.'
+          });
+        }
+        const rawText = await uploadRes.text().catch(() => "");
+        let driveJson = {};
+        try {
+          driveJson = JSON.parse(rawText);
+        } catch {
+        }
+        if (uploadRes.status === 200 || uploadRes.status === 201) {
+          return res.json({ done: true, file: driveJson });
+        }
+        return res.status(uploadRes.status || 502).json({
+          error: driveJson?.error?.message || `Failed to upload MP4 chunk to Google Drive (HTTP ${uploadRes.status || 502}).`
+        });
+      } catch (err) {
+        return res.status(500).json({
+          error: err instanceof Error ? err.message : "Google Drive chunk upload failed."
+        });
+      }
+    }
+  );
+  app.post("/api/automation/n8n-webhook", async (req, res) => {
+    res.set("Cache-Control", "no-store");
+    try {
+      const { webhookUrl, project, clips, privacyStatus = "public" } = req.body || {};
+      const urlCheck = validateN8nWebhookUrl(webhookUrl || "", { isProd: IS_PROD });
+      if (!urlCheck.valid || !urlCheck.normalizedUrl) {
+        return res.status(400).json({
+          ok: false,
+          error: urlCheck.error || "Invalid n8n webhook URL."
+        });
+      }
+      const parsedWebhook = new URL(urlCheck.normalizedUrl);
+      const hostname = parsedWebhook.hostname.toLowerCase().replace(/^\[|\]$/g, "");
+      if (hostname !== "localhost") {
+        let resolvedAddresses = [];
+        try {
+          resolvedAddresses = await dns.lookup(hostname, { all: true });
+        } catch {
+          return res.status(400).json({
+            ok: false,
+            error: "Could not resolve the n8n webhook hostname."
+          });
+        }
+        if (resolvedAddresses.length === 0 || resolvedAddresses.some((entry) => isBlockedIpAddress(entry.address))) {
+          return res.status(400).json({
+            ok: false,
+            error: "Webhook target resolves to a blocked private or loopback IP address."
+          });
+        }
+      }
+      if (!Array.isArray(clips) || clips.length === 0) {
+        return res.status(400).json({
+          ok: false,
+          error: "At least one clip is required to dispatch to n8n."
+        });
+      }
+      const payload = buildN8nWebhookPayload({
+        project,
+        clips,
+        privacyStatus
+      });
+      const webhookRes = await fetch(urlCheck.normalizedUrl, {
+        method: "POST",
+        redirect: "manual",
+        headers: {
+          "Content-Type": "application/json",
+          "User-Agent": "ClipPulse-AI-n8n-Bridge/1.0"
+        },
+        body: JSON.stringify(payload),
+        signal: AbortSignal.timeout(15e3)
+      });
+      const rawText = await webhookRes.text().catch(() => "");
+      const responsePreview = rawText.trim().slice(0, 400);
+      if (webhookRes.status >= 300 && webhookRes.status < 400) {
+        return res.status(502).json({
+          ok: false,
+          status: webhookRes.status,
+          error: "n8n webhook returned an unexpected redirect response."
+        });
+      }
+      if (!webhookRes.ok) {
+        return res.status(webhookRes.status >= 400 ? webhookRes.status : 502).json({
+          ok: false,
+          status: webhookRes.status,
+          error: `n8n webhook returned HTTP ${webhookRes.status}${responsePreview ? `: ${responsePreview}` : ""}`,
+          responsePreview
+        });
+      }
+      return res.json({
+        ok: true,
+        status: webhookRes.status,
+        clipsSent: payload.clips.length,
+        responsePreview
+      });
+    } catch (err) {
+      const isTimeout = err instanceof DOMException && err.name === "TimeoutError";
+      return res.status(isTimeout ? 504 : 502).json({
+        ok: false,
+        status: isTimeout ? 504 : 502,
+        error: isTimeout ? "n8n webhook timed out after 15 seconds." : err instanceof Error ? err.message : "Failed to reach n8n automation webhook."
       });
     }
   });

@@ -223,7 +223,7 @@ service cloud.firestore {
 
     // 2. Video Projects (Owner-scoped)
     match /projects/{projectId} {
-      allow get: if isSignedIn() && isValidId(projectId) && existing().ownerId == request.auth.uid;
+      allow get: if isSignedIn() && isValidId(projectId) && (resource == null || existing().ownerId == request.auth.uid);
       allow list: if isSignedIn() && existing().ownerId == request.auth.uid;
       allow create: if isVerifiedUser()
         && isValidId(projectId)
@@ -262,8 +262,8 @@ service cloud.firestore {
         allow get: if isSignedIn()
           && isValidId(projectId)
           && isValidId(clipId)
-          && existing().ownerId == request.auth.uid
-          && ownsParentProject(projectId);
+          && ownsParentProject(projectId)
+          && (resource == null || existing().ownerId == request.auth.uid);
         allow list: if isSignedIn()
           && isValidId(projectId)
           && existing().ownerId == request.auth.uid
@@ -322,7 +322,7 @@ service cloud.firestore {
 
     // 4. Scheduled Posts Queue (Owner-scoped with terminal state lock)
     match /scheduledPosts/{postId} {
-      allow get: if isSignedIn() && isValidId(postId) && existing().ownerId == request.auth.uid;
+      allow get: if isSignedIn() && isValidId(postId) && (resource == null || existing().ownerId == request.auth.uid);
       allow list: if isSignedIn() && existing().ownerId == request.auth.uid;
       allow create: if isVerifiedUser()
         && isValidId(postId)

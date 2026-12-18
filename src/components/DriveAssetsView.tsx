@@ -11,6 +11,7 @@ import {
   Loader2,
   RefreshCw,
   Scissors,
+  Send,
   Trash2,
   Upload,
   Video,
@@ -19,6 +20,7 @@ import type { DriveFileItem, GeneratedClip, PrivacyStatus, VideoProject } from '
 import { generateEditScript, SOURCE_REQUIRED } from '../utils/studioLogic';
 import { downloadDriveFileBlobDirect, listDriveFilesDirect } from '../utils/googleApiClient';
 import { renderVerticalShortVideo } from '../utils/videoRenderer';
+import { sendClipsToN8nWebhook } from '../utils/n8nBridge';
 import {
   applyRenderProgressEvent,
   createInitialRenderSnapshot,
@@ -32,6 +34,7 @@ import { VideoRenderModal } from './VideoRenderModal';
 interface DriveAssetsViewProps {
   driveAccessToken: string | null;
   hasYouTubeToken: boolean;
+  n8nWebhookUrl?: string;
   clips: GeneratedClip[];
   projects: VideoProject[];
   activeClipId?: string | null;
@@ -154,6 +157,7 @@ function formatDriveSize(sizeStr?: string): string {
 export const DriveAssetsView: React.FC<DriveAssetsViewProps> = ({
   driveAccessToken,
   hasYouTubeToken,
+  n8nWebhookUrl,
   clips,
   projects,
   activeClipId,
@@ -182,6 +186,8 @@ export const DriveAssetsView: React.FC<DriveAssetsViewProps> = ({
   const [selectedClipId, setSelectedClipId] = useState<string>(activeClipId || clips[0]?.id || '');
   const [uploadPrivacy, setUploadPrivacy] = useState<PrivacyStatus>('public');
   const [isRenderingMp4, setIsRenderingMp4] = useState(false);
+  const [isSendingN8n, setIsSendingN8n] = useState(false);
+  const [n8nResult, setN8nResult] = useState<{ clipsSent: number; status: number } | null>(null);
   const [renderStage, setRenderStage] = useState<string | null>(null);
   const [activeFileActionId, setActiveFileActionId] = useState<string | null>(null);
   const [uploadedResult, setUploadedResult] = useState<{
@@ -285,10 +291,32 @@ export const DriveAssetsView: React.FC<DriveAssetsViewProps> = ({
 
   const selectedClip = clips.find((c) => c.id === selectedClipId) || clips[0];
   const selectedProject =
-    selectedClip ? projects.find((p) => p.id === selectedClip.projectId) || null : null;
+    selectedClip ? projects.find((p) => p.id === selectedClip.projectId) || null : projects[0] || null;
   const selectedProjectClips = selectedProject
     ? clips.filter((c) => c.projectId === selectedProject.id)
     : [];
+  const n8nDispatchClips = selectedProjectClips.length > 0 ? selectedProjectClips : clips;
+  const hasN8nWebhook = Boolean(n8nWebhookUrl?.trim());
+
+  const handleSendAllToN8n = async () => {
+    if (!hasN8nWebhook || n8nDispatchClips.length === 0) return;
+    setIsSendingN8n(true);
+    setError(null);
+    setN8nResult(null);
+    try {
+      const res = await sendClipsToN8nWebhook({
+        webhookUrl: n8nWebhookUrl!,
+        project: selectedProject,
+        clips: n8nDispatchClips,
+        privacyStatus: uploadPrivacy,
+      });
+      setN8nResult({ clipsSent: res.clipsSent, status: res.status });
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Failed to dispatch clips to n8n.');
+    } finally {
+      setIsSendingN8n(false);
+    }
+  };
 
   const handleExportSelectedClip = async () => {
     if (!selectedClip) return;
@@ -674,6 +702,53 @@ export const DriveAssetsView: React.FC<DriveAssetsViewProps> = ({
             <ExternalLink className="w-3.5 h-3.5" />
             <span>Open in YouTube Studio</span>
           </a>
+        </div>
+      )}
+
+      {n8nResult && (
+        <div
+          role="status"
+          data-testid="drive-n8n-status"
+          className="flex items-center gap-2.5 p-3.5 rounded-xl bg-emerald-950/40 border border-emerald-700/60 text-xs text-emerald-100"
+        >
+          <CheckCircle2 className="w-4 h-4 text-emerald-400 shrink-0" />
+          <span>
+            Sent {n8nResult.clipsSent} AI clip{n8nResult.clipsSent === 1 ? '' : 's'} to n8n
+            automation webhook (HTTP {n8nResult.status}).
+          </span>
+        </div>
+      )}
+
+      {hasN8nWebhook && (
+        <div
+          data-testid="drive-n8n-bridge-card"
+          className="flex flex-col sm:flex-row sm:items-center justify-between gap-3 p-4 rounded-xl bg-zinc-900/75 border border-violet-500/35"
+        >
+          <div className="space-y-0.5 min-w-0">
+            <p className="text-xs font-bold text-white">n8n Hands-Free Automation Bridge Ready</p>
+            <p className="text-[11px] text-zinc-400">
+              Dispatch all {n8nDispatchClips.length} AI clips directly to your n8n workflow (URL →
+              n8n → Drive → YouTube) without attaching a local or Drive MP4.
+            </p>
+          </div>
+          <button
+            type="button"
+            data-testid="drive-send-n8n-btn"
+            disabled={isSendingN8n || n8nDispatchClips.length === 0}
+            onClick={() => void handleSendAllToN8n()}
+            className="h-9 px-3.5 rounded-lg bg-violet-600 hover:bg-violet-500 text-white text-xs font-semibold inline-flex items-center gap-1.5 whitespace-nowrap shrink-0 cursor-pointer disabled:opacity-50"
+          >
+            {isSendingN8n ? (
+              <Loader2 className="w-3.5 h-3.5 animate-spin" />
+            ) : (
+              <Send className="w-3.5 h-3.5" />
+            )}
+            <span>
+              {isSendingN8n
+                ? 'Sending to n8n...'
+                : `Send All Clips to n8n (${n8nDispatchClips.length})`}
+            </span>
+          </button>
         </div>
       )}
 

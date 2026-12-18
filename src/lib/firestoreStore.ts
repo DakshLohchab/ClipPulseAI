@@ -144,13 +144,18 @@ export async function loadUserProjects(ownerId: string): Promise<VideoProject[]>
   }
 }
 
-export async function saveProjectToFirestore(project: VideoProject): Promise<void> {
+export async function saveProjectToFirestore(
+  project: VideoProject,
+  isUpdate?: boolean
+): Promise<void> {
   const path = `projects/${project.id}`;
   const ref = doc(db, 'projects', project.id);
-  let exists = false;
+  let exists = Boolean(isUpdate);
   try {
-    const snap = await getDoc(ref);
-    exists = snap.exists();
+    if (isUpdate === undefined) {
+      const snap = await getDoc(ref);
+      exists = snap.exists();
+    }
     const title = nonEmptyStr(project.title, 'Untitled Video', 200);
     const channelName = nonEmptyStr(project.channelName, 'YouTube Creator', 140);
     const thumbnailUrl = String(project.thumbnailUrl || '').slice(0, 512);
@@ -171,7 +176,11 @@ export async function saveProjectToFirestore(project: VideoProject): Promise<voi
         updatedAt: serverTimestamp(),
       });
     } else {
-      const youtubeVideoId = nonEmptyStr(project.youtubeVideoId, 'unknown', 32);
+      const rawVideoId = nonEmptyStr(project.youtubeVideoId, 'unknown', 32).replace(
+        /[^a-zA-Z0-9_-]/g,
+        ''
+      );
+      const youtubeVideoId = (rawVideoId || 'unknown').slice(0, 32);
       const youtubeUrl = nonEmptyStr(
         project.youtubeUrl,
         `https://www.youtube.com/watch?v=${youtubeVideoId}`,
@@ -355,13 +364,18 @@ export async function loadScheduledPosts(ownerId: string): Promise<ScheduledPost
   }
 }
 
-export async function saveScheduledPostToFirestore(post: ScheduledPost): Promise<void> {
+export async function saveScheduledPostToFirestore(
+  post: ScheduledPost,
+  isUpdate?: boolean
+): Promise<void> {
   const path = `scheduledPosts/${post.id}`;
   const ref = doc(db, 'scheduledPosts', post.id);
-  let exists = false;
+  let exists = Boolean(isUpdate);
   try {
-    const snap = await getDoc(ref);
-    exists = snap.exists();
+    if (isUpdate === undefined) {
+      const snap = await getDoc(ref);
+      exists = snap.exists();
+    }
     const title = nonEmptyStr(post.title, 'Untitled Short #Shorts', 120);
     const description = String(post.description || '').slice(0, 2000);
     const hashtags = (Array.isArray(post.hashtags) ? post.hashtags : []).slice(0, 15);

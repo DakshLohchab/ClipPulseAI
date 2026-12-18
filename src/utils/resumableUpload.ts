@@ -1,5 +1,6 @@
 // Keep a single session in memory. A lost final response must never start another videos.insert.
 export const CHUNK_BYTES = 1024 * 1024;
+export const DRIVE_CHUNK_BYTES = 2 * 1024 * 1024;
 
 export function parseRetryAfterSeconds(headerValue: string | null | undefined, nowMs = Date.now()): number {
   const raw = String(headerValue || '').trim();
@@ -16,13 +17,17 @@ export function parseRetryAfterSeconds(headerValue: string | null | undefined, n
   return 0;
 }
 
-export function validUploadRange(range: string, length: number): boolean {
+export function validUploadRange(
+  range: string,
+  length: number,
+  maxChunkBytes = CHUNK_BYTES
+): boolean {
   const match = /^bytes (?:(\d+)-(\d+)|\*)\/(\d+)$/.exec(range);
   if (!match || !Number.isSafeInteger(+match[3]) || +match[3] < 1) return false;
   if (!match[1]) return length === 0;
   const start = +match[1], end = +match[2], total = +match[3];
   return start <= end && end < total && end - start + 1 === length &&
-    (length === CHUNK_BYTES || (length <= CHUNK_BYTES && end + 1 === total));
+    (length === maxChunkBytes || (length <= maxChunkBytes && end + 1 === total));
 }
 
 export function confirmedBytes(range: string | null): number {

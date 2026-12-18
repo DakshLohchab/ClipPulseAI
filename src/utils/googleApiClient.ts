@@ -1,4 +1,4 @@
-import { resumeVideoUpload } from './resumableUpload';
+import { DRIVE_CHUNK_BYTES, resumeVideoUpload } from './resumableUpload';
 import firebaseConfig from '../../firebase-applet-config.json';
 import { clearDriveToken, clearYouTubeToken } from '../lib/firebase';
 import type { DriveFileItem, PrivacyStatus } from '../types/studio';
@@ -698,31 +698,37 @@ export async function uploadDriveBinaryFileDirect(
     onProgress?: (info: { percent: number; loadedBytes: number; totalBytes: number }) => void;
   }
 ): Promise<DriveFileItem> {
+  const cleanToken = String(accessToken || '').trim();
+  if (!cleanToken) {
+    throw new Error('Google Drive OAuth access token is missing. Click "Connect Google Drive" first.');
+  }
   if (options?.signal?.aborted) {
     throw new DOMException('Google Drive upload cancelled.', 'AbortError');
   }
   if (!blob || blob.size <= 0) {
     throw new Error('Cannot upload an empty video file to Google Drive.');
   }
-  const cleanMime = (mimeType || blob.type || 'video/mp4').split(';')[0].trim();
+  const cleanMime = (mimeType || blob.type || 'video/mp4').split(';')[0].trim() || 'video/mp4';
   const safeName = fileName.trim().slice(0, 140) || 'ClipPulse_Short.mp4';
 
   options?.onProgress?.({ percent: 2, loadedBytes: 0, totalBytes: blob.size });
 
-  // 1. Initiate a Google Drive resumable upload session (supports files > 5 MB)
+  // 1. Initiate Google Drive resumable upload session via same-origin server proxy
   const initRes = await fetchWithTimeout(
-    'https://www.googleapis.com/upload/drive/v3/files?uploadType=resumable&fields=id,name,mimeType,size,webViewLink,modifiedTime',
+    '/api/drive/upload/init',
     {
       method: 'POST',
       headers: {
-        Authorization: `Bearer ${accessToken}`,
-        'Content-Type': 'application/json; charset=UTF-8',
-        'X-Upload-Content-Type': cleanMime,
-        'X-Upload-Content-Length': String(blob.size),
+        'Content-Type': 'application/json',
+        'X-Google-Access-Token': cleanToken,
       },
-      body: JSON.stringify({ name: safeName, mimeType: cleanMime }),
+      body: JSON.stringify({
+        fileName: safeName,
+        mimeType: cleanMime,
+        fileSize: blob.size,
+      }),
     },
-    20000,
+    25000,
     'Google Drive upload setup',
     options?.signal
   );
@@ -732,21 +738,22 @@ export async function uploadDriveBinaryFileDirect(
     throw new Error('Your Google Drive session expired. Click "Connect Google Drive" again and retry.');
   }
 
-  const sessionUri = initRes.headers.get('Location');
-  if (!initRes.ok || !sessionUri) {
-    const rawErr = await initRes.text().catch(() => '');
-    let msg = '';
-    try {
-      msg = (JSON.parse(rawErr) as { error?: { message?: string } })?.error?.message || '';
-    } catch {
-      msg = rawErr.slice(0, 200);
-    }
-    throw new Error(msg || `Failed to start Google Drive upload session (HTTP ${initRes.status}).`);
+  const initJson = (await initRes.json().catch(() => null)) as {
+    uploadSessionUrl?: string;
+    error?: string;
+  } | null;
+
+  if (!initRes.ok || !initJson?.uploadSessionUrl) {
+    throw new Error(
+      initJson?.error || `Failed to start Google Drive upload session (HTTP ${initRes.status}).`
+    );
   }
 
-  // 2. Upload chunks via XHR so large MP4s stream cleanly with smooth live progress
-  const DRIVE_CHUNK_BYTES = 4 * 1024 * 1024; // 4 MiB (multiple of 256 KiB)
+  const uploadSessionUrl = initJson.uploadSessionUrl;
+
+  // 2. Upload 2 MiB chunks through same-origin /api/drive/upload/chunk (avoids browser CORS/308 failures)
   let offset = 0;
+  let stalledAttempts = 0;
 
   while (offset < blob.size) {
     if (options?.signal?.aborted) {
@@ -754,97 +761,137 @@ export async function uploadDriveBinaryFileDirect(
     }
     const end = Math.min(offset + DRIVE_CHUNK_BYTES, blob.size);
     const chunk = blob.slice(offset, end);
+    const contentRange = `bytes ${offset}-${end - 1}/${blob.size}`;
 
-    const chunkResult = await new Promise<{ done: true; file: DriveFileItem } | { done: false; nextOffset: number }>(
-      (resolve, reject) => {
-        const xhr = new XMLHttpRequest();
-        xhr.open('PUT', sessionUri);
-        xhr.timeout = 95000;
-        xhr.setRequestHeader('Content-Type', cleanMime);
-        xhr.setRequestHeader('Content-Range', `bytes ${offset}-${end - 1}/${blob.size}`);
+    const chunkResult = await new Promise<
+      { done: true; file: DriveFileItem } | { done: false; nextOffset: number }
+    >((resolve, reject) => {
+      const xhr = new XMLHttpRequest();
+      xhr.open('POST', '/api/drive/upload/chunk');
+      xhr.timeout = 95000;
+      xhr.setRequestHeader('Content-Type', 'application/octet-stream');
+      xhr.setRequestHeader('X-Google-Access-Token', cleanToken);
+      xhr.setRequestHeader('X-Upload-Session-Url', uploadSessionUrl);
+      xhr.setRequestHeader('X-Upload-Range', contentRange);
+      xhr.setRequestHeader('X-Video-Mime-Type', cleanMime);
 
-        const onAbort = () => {
-          try {
-            xhr.abort();
-          } catch {
-            // ignore
-          }
-          reject(new DOMException('Google Drive upload cancelled.', 'AbortError'));
-        };
-        options?.signal?.addEventListener('abort', onAbort, { once: true });
+      const onAbort = () => {
+        try {
+          xhr.abort();
+        } catch {
+          // ignore
+        }
+        reject(new DOMException('Google Drive upload cancelled.', 'AbortError'));
+      };
+      options?.signal?.addEventListener('abort', onAbort, { once: true });
 
-        const cleanup = () => {
-          options?.signal?.removeEventListener('abort', onAbort);
-        };
+      const cleanup = () => {
+        options?.signal?.removeEventListener('abort', onAbort);
+      };
 
-        xhr.upload.onprogress = (ev) => {
-          const chunkLoaded = ev.lengthComputable && ev.total > 0 ? ev.loaded : chunk.size;
-          const totalLoaded = Math.min(blob.size, offset + chunkLoaded);
-          const pct = Math.max(2, Math.min(99, Math.round((totalLoaded / blob.size) * 100)));
-          options?.onProgress?.({
-            percent: pct,
-            loadedBytes: totalLoaded,
-            totalBytes: blob.size,
-          });
-        };
+      xhr.upload.onprogress = (ev) => {
+        const chunkLoaded = ev.lengthComputable && ev.total > 0 ? ev.loaded : chunk.size;
+        const totalLoaded = Math.min(blob.size, offset + chunkLoaded);
+        const pct = Math.max(2, Math.min(99, Math.round((totalLoaded / blob.size) * 100)));
+        options?.onProgress?.({
+          percent: pct,
+          loadedBytes: totalLoaded,
+          totalBytes: blob.size,
+        });
+      };
 
-        xhr.onload = () => {
-          cleanup();
-          if (xhr.status === 308) {
-            const rangeHeader = xhr.getResponseHeader('Range');
-            const m = rangeHeader ? /^bytes=0-(\d+)$/i.exec(rangeHeader) : null;
-            const nextOffset = m ? Number(m[1]) + 1 : end;
-            const pct = Math.max(2, Math.min(99, Math.round((nextOffset / blob.size) * 100)));
+      xhr.onload = () => {
+        cleanup();
+        let data: {
+          done?: boolean;
+          nextOffset?: number;
+          file?: DriveFileItem;
+          error?: string;
+        } = {};
+        try {
+          data = JSON.parse(xhr.responseText || '{}');
+        } catch {
+          // non-JSON response
+        }
+
+        if (xhr.status === 401) {
+          clearDriveToken();
+          reject(
+            new Error('Your Google Drive session expired. Click "Connect Google Drive" again and retry.')
+          );
+          return;
+        }
+
+        if (xhr.status >= 200 && xhr.status < 300) {
+          if (data.done === true && data.file) {
             options?.onProgress?.({
-              percent: pct,
-              loadedBytes: nextOffset,
+              percent: 100,
+              loadedBytes: blob.size,
               totalBytes: blob.size,
             });
-            resolve({ done: false, nextOffset });
+            resolve({ done: true, file: data.file });
             return;
           }
-          let data: DriveFileItem & { error?: { message?: string } } = {} as DriveFileItem & {
-            error?: { message?: string };
-          };
-          try {
-            data = JSON.parse(xhr.responseText || '{}');
-          } catch {
-            // ignore
+          if (data.done === false && typeof data.nextOffset === 'number') {
+            resolve({ done: false, nextOffset: data.nextOffset });
+            return;
           }
-          if (xhr.status >= 200 && xhr.status < 300) {
-            options?.onProgress?.({ percent: 100, loadedBytes: blob.size, totalBytes: blob.size });
-            resolve({ done: true, file: data });
-          } else if (xhr.status === 401) {
-            clearDriveToken();
-            reject(new Error('Your Google Drive session expired. Click "Connect Google Drive" again and retry.'));
-          } else {
-            reject(new Error(data?.error?.message || `Failed to save MP4 to Google Drive (HTTP ${xhr.status}).`));
-          }
-        };
+          reject(new Error(data.error || 'Google Drive upload proxy returned an invalid chunk response.'));
+          return;
+        }
 
-        xhr.onerror = () => {
-          cleanup();
-          reject(new Error('Network error while uploading MP4 to Google Drive.'));
-        };
+        reject(
+          new Error(data.error || `Failed to save MP4 to Google Drive (HTTP ${xhr.status}).`)
+        );
+      };
 
-        xhr.ontimeout = () => {
-          cleanup();
-          reject(new Error('Google Drive MP4 upload timed out after 95s. Please retry.'));
-        };
+      xhr.onerror = () => {
+        cleanup();
+        reject(new Error('Network error while uploading MP4 to Google Drive.'));
+      };
 
-        xhr.onabort = () => {
-          cleanup();
-          reject(new DOMException('Google Drive upload cancelled.', 'AbortError'));
-        };
+      xhr.ontimeout = () => {
+        cleanup();
+        reject(new Error('Google Drive MP4 upload timed out after 95s. Please retry.'));
+      };
 
-        xhr.send(chunk);
-      }
-    );
+      xhr.onabort = () => {
+        cleanup();
+        reject(new DOMException('Google Drive upload cancelled.', 'AbortError'));
+      };
+
+      xhr.send(chunk);
+    });
 
     if (chunkResult.done) {
       return chunkResult.file;
     }
-    offset = chunkResult.nextOffset;
+
+    const nextOffset = chunkResult.nextOffset;
+    if (
+      !Number.isSafeInteger(nextOffset) ||
+      nextOffset < offset ||
+      nextOffset > end ||
+      nextOffset >= blob.size
+    ) {
+      throw new Error('Google Drive upload proxy returned an unconfirmed byte offset.');
+    }
+
+    if (nextOffset === offset) {
+      stalledAttempts += 1;
+      if (stalledAttempts > 3) {
+        throw new Error('Google Drive upload stalled without advancing confirmed bytes. Please retry.');
+      }
+      continue;
+    }
+
+    stalledAttempts = 0;
+    offset = nextOffset;
+    options?.onProgress?.({
+      percent: Math.max(2, Math.min(99, Math.round((offset / blob.size) * 100))),
+      loadedBytes: offset,
+      totalBytes: blob.size,
+    });
   }
 
   throw new Error('Google Drive upload ended unexpectedly without confirming file metadata.');

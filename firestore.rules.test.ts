@@ -32,8 +32,9 @@ test('firestore.rules enforces Eight Pillars and Dirty Dozen invariants', () => 
   // Pillar 6: PII isolation (users collection denies list)
   assert.match(rules, /allow list: if false;/);
 
-  // Pillar 8: Query enforcer on list rules
+  // Pillar 8: Query enforcer on list rules and safe get existence check
   assert.match(rules, /allow list: if isSignedIn\(\) && existing\(\)\.ownerId == request\.auth\.uid;/);
+  assert.match(rules, /allow get:[\s\S]*resource == null \|\| existing\(\)\.ownerId == request\.auth\.uid/);
 
   // Verified email enforcement & server timestamps & terminal state lock
   assert.match(rules, /request\.auth\.token\.email_verified == true/);

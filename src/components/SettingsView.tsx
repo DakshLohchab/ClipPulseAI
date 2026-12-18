@@ -13,6 +13,7 @@ import {
   Link2,
   Loader2,
   RefreshCw,
+  Send,
   Server,
   Terminal,
   Unlink,
@@ -37,6 +38,7 @@ import {
   setPreferColabGpu,
   type ColabMcpDiagnosticResult,
 } from '../utils/colabClient';
+import { validateN8nWebhookUrl } from '../utils/n8nBridge';
 
 interface SettingsViewProps {
   settings: UserProfileSettings;
@@ -66,9 +68,11 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
   const [form, setForm] = useState<UserProfileSettings>(settings);
   const [isSaving, setIsSaving] = useState(false);
   const [savedNotice, setSavedNotice] = useState(false);
+  const [webhookError, setWebhookError] = useState<string | null>(null);
 
   useEffect(() => {
     setForm(settings);
+    setWebhookError(null);
   }, [settings]);
 
   const [colabStatus, setColabStatus] = useState<ColabBridgeStatus | null>(null);
@@ -192,10 +196,29 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
 
   const handleSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
+    const rawWebhook = (form.n8nWebhookUrl || '').trim();
+    let normalizedWebhook = '';
+    if (rawWebhook) {
+      const isProd =
+        typeof window !== 'undefined' &&
+        !['localhost', '127.0.0.1'].includes(window.location.hostname);
+      const check = validateN8nWebhookUrl(rawWebhook, { isProd });
+      if (!check.valid || !check.normalizedUrl) {
+        setWebhookError(check.error || 'Enter a valid https:// n8n webhook URL.');
+        return;
+      }
+      normalizedWebhook = check.normalizedUrl;
+    }
+    setWebhookError(null);
     setIsSaving(true);
     setSavedNotice(false);
     try {
-      await onSaveSettings(form);
+      const nextSettings: UserProfileSettings = {
+        ...form,
+        n8nWebhookUrl: normalizedWebhook,
+      };
+      setForm(nextSettings);
+      await onSaveSettings(nextSettings);
       setSavedNotice(true);
       setTimeout(() => setSavedNotice(false), 3000);
     } finally {
@@ -354,6 +377,36 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
             placeholder="Example: Speak directly to technical founders. Avoid clickbait exclamation marks; favor crisp quantified claims and punchy active verbs."
             className="w-full p-3 rounded-lg bg-zinc-950 border border-zinc-800 text-sm text-zinc-100 placeholder:text-zinc-500 focus:outline-none focus:border-violet-500"
           />
+        </div>
+
+        <div className="space-y-1.5">
+          <label htmlFor="rule-n8n-webhook" className="block text-xs font-medium text-zinc-300">
+            <span className="inline-flex items-center gap-1.5">
+              <Send className="w-3.5 h-3.5 text-violet-400" />
+              <span>n8n Automation Webhook URL (Optional)</span>
+            </span>
+          </label>
+          <input
+            id="rule-n8n-webhook"
+            type="url"
+            value={form.n8nWebhookUrl || ''}
+            onChange={(e) => {
+              setWebhookError(null);
+              setForm({ ...form, n8nWebhookUrl: e.target.value });
+            }}
+            placeholder="https://your-n8n.example.com/webhook/clippulse-shorts"
+            className="w-full h-10 px-3 rounded-lg bg-zinc-950 border border-zinc-800 text-xs font-mono text-zinc-100 placeholder:text-zinc-500 focus:outline-none focus:border-violet-500"
+          />
+          <p className="text-[11px] text-zinc-400">
+            Optional hands-free bridge: unlocks a 1-click &ldquo;Send All Clips to n8n&rdquo; button in
+            Shorts Studio and Google Drive so n8n can process URL → Drive → YouTube without attaching an
+            MP4 in your browser.
+          </p>
+          {webhookError && (
+            <p role="alert" className="text-xs text-red-400">
+              {webhookError}
+            </p>
+          )}
         </div>
 
         <div className="flex justify-end">

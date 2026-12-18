@@ -3,12 +3,19 @@ import 'dotenv/config';
 import express from 'express';
 import http from 'http';
 import crypto from 'crypto';
+import dns from 'dns/promises';
 import path from 'path';
 import fs from 'fs';
 import os from 'os';
 import { spawn } from 'child_process';
 import { fileURLToPath } from 'url';
 import { WebSocketServer, WebSocket } from 'ws';
+import {
+  buildN8nWebhookPayload,
+  isAllowedDriveUploadUrl,
+  isBlockedIpAddress,
+  validateN8nWebhookUrl,
+} from './src/utils/n8nBridge.ts';
 import {
   COLAB_WORKER_TTL_MS,
   MAX_COLAB_RELAY_BYTES,
@@ -573,6 +580,14 @@ async function startServer() {
       return authHeader;
     }
     return null;
+  };
+
+  const extractDriveBearerAuth = (req: express.Request): string | null => {
+    const driveHeader = String(req.headers['x-drive-access-token'] || '').trim();
+    if (driveHeader) {
+      return driveHeader.startsWith('Bearer ') ? driveHeader : `Bearer ${driveHeader}`;
+    }
+    return extractGoogleBearerAuth(req);
   };
 
   // 1b. Connected YouTube Channel Profile + Upload Scope Verification (via user's OAuth token)
@@ -2063,6 +2078,268 @@ async function startServer() {
     } catch (err) {
       return res.status(500).json({
         error: err instanceof Error ? err.message : 'Google Drive export failed.',
+      });
+    }
+  });
+
+  // 11a-1. Server-side Google Drive Resumable Upload Init (eliminates browser CORS/308 issues)
+  app.post('/api/drive/upload/init', async (req, res) => {
+    res.set('Cache-Control', 'no-store');
+    const token = extractDriveBearerAuth(req);
+    if (!token) {
+      return res.status(401).json({ error: 'Google Drive access token required.' });
+    }
+    try {
+      const {
+        fileName = 'ClipPulse_Short.mp4',
+        mimeType = 'video/mp4',
+        fileSize,
+      } = (req.body || {}) as {
+        fileName?: string;
+        mimeType?: string;
+        fileSize?: number;
+      };
+
+      const byteLength = Number(fileSize);
+      if (!Number.isSafeInteger(byteLength) || byteLength < 1) {
+        return res.status(400).json({ error: 'A valid non-empty fileSize is required.' });
+      }
+      const cleanMime = String(mimeType || 'video/mp4').split(';')[0].trim() || 'video/mp4';
+      const safeName = String(fileName || 'ClipPulse_Short.mp4').trim().slice(0, 140) || 'ClipPulse_Short.mp4';
+
+      const initRes = await fetch(
+        'https://www.googleapis.com/upload/drive/v3/files?uploadType=resumable&fields=id,name,mimeType,size,webViewLink,modifiedTime',
+        {
+          method: 'POST',
+          redirect: 'manual',
+          headers: {
+            Authorization: token,
+            'Content-Type': 'application/json; charset=UTF-8',
+            'X-Upload-Content-Type': cleanMime,
+            'X-Upload-Content-Length': String(byteLength),
+          },
+          body: JSON.stringify({ name: safeName, mimeType: cleanMime }),
+          signal: AbortSignal.timeout(25000),
+        }
+      );
+
+      if (initRes.status === 401) {
+        return res.status(401).json({
+          error: 'Your Google Drive session expired. Click "Connect Google Drive" again and retry.',
+        });
+      }
+
+      const uploadSessionUrl = initRes.headers.get('location') || '';
+      if (!initRes.ok) {
+        const rawErr = await initRes.text().catch(() => '');
+        let msg = '';
+        try {
+          msg = (JSON.parse(rawErr) as { error?: { message?: string } })?.error?.message || '';
+        } catch {
+          msg = rawErr.slice(0, 220);
+        }
+        return res.status(initRes.status).json({
+          error: msg || `Failed to start Google Drive upload session (HTTP ${initRes.status}).`,
+        });
+      }
+
+      if (!isAllowedDriveUploadUrl(uploadSessionUrl)) {
+        return res.status(502).json({
+          error: 'Google Drive did not return a valid resumable upload Location URL.',
+        });
+      }
+
+      return res.json({ uploadSessionUrl });
+    } catch (err) {
+      return res.status(500).json({
+        error: err instanceof Error ? err.message : 'Failed to initialize Google Drive upload.',
+      });
+    }
+  });
+
+  // 11a-2. Server-side Google Drive Resumable Chunk Proxy (handles 308 Resume Incomplete cleanly)
+  app.post(
+    '/api/drive/upload/chunk',
+    express.raw({ type: '*/*', limit: '6mb' }),
+    async (req, res) => {
+      res.set('Cache-Control', 'no-store');
+      const token = extractDriveBearerAuth(req);
+      if (!token) {
+        return res.status(401).json({ error: 'Google Drive access token required.' });
+      }
+      try {
+        const uploadSessionUrl = String(req.headers['x-upload-session-url'] || '').trim();
+        const range = String(req.headers['x-upload-range'] || '').trim();
+        const cleanMime =
+          String(req.headers['x-video-mime-type'] || 'video/mp4').split(';')[0].trim() || 'video/mp4';
+
+        if (!isAllowedDriveUploadUrl(uploadSessionUrl)) {
+          return res.status(400).json({ error: 'Invalid Google Drive resumable upload session URL.' });
+        }
+
+        const chunkBuffer = Buffer.isBuffer(req.body) ? req.body : Buffer.alloc(0);
+        if (range ? !validUploadRange(range, chunkBuffer.length, 6 * 1024 * 1024) : chunkBuffer.length < 1) {
+          return res.status(400).json({ error: 'Invalid Drive upload chunk payload or byte range.' });
+        }
+
+        const uploadRes = await fetch(uploadSessionUrl, {
+          method: 'PUT',
+          redirect: 'manual',
+          headers: {
+            Authorization: token,
+            'Content-Type': cleanMime,
+            'Content-Length': String(chunkBuffer.length),
+            ...(range ? { 'Content-Range': range } : {}),
+          },
+          body: new Uint8Array(chunkBuffer),
+          signal: AbortSignal.timeout(90000),
+        });
+
+        const retryAfter = uploadRes.headers.get('retry-after');
+        if (retryAfter) res.set('Retry-After', retryAfter);
+
+        if (uploadRes.status === 308) {
+          return res.json({
+            done: false,
+            nextOffset: confirmedBytes(uploadRes.headers.get('range')),
+          });
+        }
+
+        if (uploadRes.status === 401) {
+          return res.status(401).json({
+            error: 'Your Google Drive session expired. Click "Connect Google Drive" again and retry.',
+          });
+        }
+
+        const rawText = await uploadRes.text().catch(() => '');
+        let driveJson: Record<string, unknown> & { error?: { message?: string } } = {};
+        try {
+          driveJson = JSON.parse(rawText) as Record<string, unknown> & {
+            error?: { message?: string };
+          };
+        } catch {
+          // non-JSON upstream response
+        }
+
+        if (uploadRes.status === 200 || uploadRes.status === 201) {
+          return res.json({ done: true, file: driveJson });
+        }
+
+        return res.status(uploadRes.status || 502).json({
+          error:
+            driveJson?.error?.message ||
+            `Failed to upload MP4 chunk to Google Drive (HTTP ${uploadRes.status || 502}).`,
+        });
+      } catch (err) {
+        return res.status(500).json({
+          error: err instanceof Error ? err.message : 'Google Drive chunk upload failed.',
+        });
+      }
+    }
+  );
+
+  // 11a-3. Optional n8n Automation Webhook Bridge (SSRF-hardened relay with 15s timeout)
+  app.post('/api/automation/n8n-webhook', async (req, res) => {
+    res.set('Cache-Control', 'no-store');
+    try {
+      const { webhookUrl, project, clips, privacyStatus = 'public' } = (req.body || {}) as {
+        webhookUrl?: string;
+        project?: Record<string, unknown> | null;
+        clips?: Array<Record<string, unknown>>;
+        privacyStatus?: 'public' | 'unlisted' | 'private';
+      };
+
+      const urlCheck = validateN8nWebhookUrl(webhookUrl || '', { isProd: IS_PROD });
+      if (!urlCheck.valid || !urlCheck.normalizedUrl) {
+        return res.status(400).json({
+          ok: false,
+          error: urlCheck.error || 'Invalid n8n webhook URL.',
+        });
+      }
+
+      const parsedWebhook = new URL(urlCheck.normalizedUrl);
+      const hostname = parsedWebhook.hostname.toLowerCase().replace(/^\[|\]$/g, '');
+      if (hostname !== 'localhost') {
+        let resolvedAddresses: Array<{ address: string }> = [];
+        try {
+          resolvedAddresses = await dns.lookup(hostname, { all: true });
+        } catch {
+          return res.status(400).json({
+            ok: false,
+            error: 'Could not resolve the n8n webhook hostname.',
+          });
+        }
+        if (
+          resolvedAddresses.length === 0 ||
+          resolvedAddresses.some((entry) => isBlockedIpAddress(entry.address))
+        ) {
+          return res.status(400).json({
+            ok: false,
+            error: 'Webhook target resolves to a blocked private or loopback IP address.',
+          });
+        }
+      }
+
+      if (!Array.isArray(clips) || clips.length === 0) {
+        return res.status(400).json({
+          ok: false,
+          error: 'At least one clip is required to dispatch to n8n.',
+        });
+      }
+
+      const payload = buildN8nWebhookPayload({
+        project: project as Parameters<typeof buildN8nWebhookPayload>[0]['project'],
+        clips: clips as Parameters<typeof buildN8nWebhookPayload>[0]['clips'],
+        privacyStatus,
+      });
+
+      const webhookRes = await fetch(urlCheck.normalizedUrl, {
+        method: 'POST',
+        redirect: 'manual',
+        headers: {
+          'Content-Type': 'application/json',
+          'User-Agent': 'ClipPulse-AI-n8n-Bridge/1.0',
+        },
+        body: JSON.stringify(payload),
+        signal: AbortSignal.timeout(15000),
+      });
+
+      const rawText = await webhookRes.text().catch(() => '');
+      const responsePreview = rawText.trim().slice(0, 400);
+
+      if (webhookRes.status >= 300 && webhookRes.status < 400) {
+        return res.status(502).json({
+          ok: false,
+          status: webhookRes.status,
+          error: 'n8n webhook returned an unexpected redirect response.',
+        });
+      }
+
+      if (!webhookRes.ok) {
+        return res.status(webhookRes.status >= 400 ? webhookRes.status : 502).json({
+          ok: false,
+          status: webhookRes.status,
+          error: `n8n webhook returned HTTP ${webhookRes.status}${responsePreview ? `: ${responsePreview}` : ''}`,
+          responsePreview,
+        });
+      }
+
+      return res.json({
+        ok: true,
+        status: webhookRes.status,
+        clipsSent: payload.clips.length,
+        responsePreview,
+      });
+    } catch (err) {
+      const isTimeout = err instanceof DOMException && err.name === 'TimeoutError';
+      return res.status(isTimeout ? 504 : 502).json({
+        ok: false,
+        status: isTimeout ? 504 : 502,
+        error: isTimeout
+          ? 'n8n webhook timed out after 15 seconds.'
+          : err instanceof Error
+            ? err.message
+            : 'Failed to reach n8n automation webhook.',
       });
     }
   });

@@ -22,6 +22,7 @@ import {
   Pause,
   Play,
   Scissors,
+  Send,
   ShieldCheck,
   Sparkles,
   SplitSquareHorizontal,
@@ -86,6 +87,7 @@ import {
   type RenderWorkflowKind,
 } from '../utils/renderProgress';
 import type { ColabBridgeStatus } from '../utils/colabMcpBridge';
+import { sendClipsToN8nWebhook } from '../utils/n8nBridge';
 import { VideoRenderModal } from './VideoRenderModal';
 
 interface ShortsStudioViewProps {
@@ -94,6 +96,7 @@ interface ShortsStudioViewProps {
   selectedProjectId: string | null;
   selectedClipId: string | null;
   brandVoicePrompt: string;
+  n8nWebhookUrl?: string;
   hasYouTubeToken: boolean;
   driveAccessToken: string | null;
   driveRefreshNonce?: number;
@@ -255,6 +258,7 @@ export const ShortsStudioView: React.FC<ShortsStudioViewProps> = ({
   selectedProjectId,
   selectedClipId,
   brandVoicePrompt,
+  n8nWebhookUrl,
   hasYouTubeToken,
   driveAccessToken,
   driveRefreshNonce = 0,
@@ -468,7 +472,32 @@ export const ShortsStudioView: React.FC<ShortsStudioViewProps> = ({
   const [isApplyingAll, setIsApplyingAll] = useState(false);
   const [isQueueingAll, setIsQueueingAll] = useState(false);
   const [isBatchUploading, setIsBatchUploading] = useState(false);
+  const [isSendingN8n, setIsSendingN8n] = useState(false);
   const activeBatchClipIndexRef = useRef<number>(-1);
+
+  const hasN8nWebhook = Boolean(n8nWebhookUrl?.trim());
+
+  const handleSendAllToN8n = async () => {
+    if (!hasN8nWebhook || !activeProject || projectClips.length === 0) return;
+    setIsSendingN8n(true);
+    setErrorMessage(null);
+    setStatusMessage(null);
+    try {
+      const res = await sendClipsToN8nWebhook({
+        webhookUrl: n8nWebhookUrl!,
+        project: activeProject,
+        clips: projectClips,
+        privacyStatus: publishPrivacy,
+      });
+      setStatusMessage(
+        `Sent ${res.clipsSent} AI clip${res.clipsSent === 1 ? '' : 's'} to n8n webhook (HTTP ${res.status}).`
+      );
+    } catch (err) {
+      setErrorMessage(err instanceof Error ? err.message : 'Failed to send clips to n8n.');
+    } finally {
+      setIsSendingN8n(false);
+    }
+  };
 
   const activeCuts = useMemo(
     () => (draft ? buildDefaultCutList(draft) : []),
@@ -1655,8 +1684,8 @@ export const ShortsStudioView: React.FC<ShortsStudioViewProps> = ({
   return (
     <div className="space-y-6">
       {/* Top Clip Selector & Mass-Production Bar */}
-      <div className="bg-zinc-900/75 border border-zinc-800/90 rounded-xl p-4 flex flex-col lg:flex-row lg:items-center justify-between gap-4">
-        <div className="flex flex-wrap items-center gap-3">
+      <div className="bg-zinc-900/75 border border-zinc-800/90 rounded-xl p-4 flex flex-col xl:flex-row xl:items-center justify-between gap-3">
+        <div className="flex flex-wrap items-center gap-3 min-w-0">
           <label htmlFor="studio-project-select" className="text-xs font-medium text-zinc-400">
             Project
           </label>
@@ -1691,7 +1720,7 @@ export const ShortsStudioView: React.FC<ShortsStudioViewProps> = ({
           </div>
         </div>
 
-        <div className="flex flex-wrap items-center gap-2 shrink-0">
+        <div className="flex flex-wrap items-center xl:justify-end gap-2">
           {onApplyStyleToAll && projectClips.length > 1 && (
             <button
               type="button"
@@ -1741,6 +1770,19 @@ export const ShortsStudioView: React.FC<ShortsStudioViewProps> = ({
             >
               {isBatchUploading ? <Loader2 className="w-3.5 h-3.5 animate-spin" /> : <CloudUpload className="w-3.5 h-3.5" />}
               <span>Upload All ({projectClips.length})</span>
+            </button>
+          )}
+
+          {hasN8nWebhook && projectClips.length > 0 && (
+            <button
+              type="button"
+              data-testid="studio-send-n8n-btn"
+              disabled={isSendingN8n}
+              onClick={() => void handleSendAllToN8n()}
+              className="h-9 px-3 rounded-lg bg-emerald-600 hover:bg-emerald-500 text-xs font-semibold text-white inline-flex items-center gap-1.5 transition-colors whitespace-nowrap cursor-pointer disabled:opacity-50"
+            >
+              {isSendingN8n ? <Loader2 className="w-3.5 h-3.5 animate-spin" /> : <Send className="w-3.5 h-3.5" />}
+              <span>{isSendingN8n ? 'Sending to n8n...' : `Send All Clips to n8n (${projectClips.length})`}</span>
             </button>
           )}
 
@@ -3882,6 +3924,18 @@ export const ShortsStudioView: React.FC<ShortsStudioViewProps> = ({
                       <FolderOpen className="w-3.5 h-3.5" />
                       <span>{driveAccessToken ? 'Pick MP4 from Google Drive' : 'Connect Google Drive'}</span>
                     </button>
+
+                    {hasN8nWebhook && projectClips.length > 0 && (
+                      <button
+                        type="button"
+                        disabled={isSendingN8n}
+                        onClick={() => void handleSendAllToN8n()}
+                        className="h-8 px-3 rounded-lg bg-zinc-800 hover:bg-zinc-700 border border-zinc-700 text-white text-xs font-semibold inline-flex items-center gap-1.5 cursor-pointer disabled:opacity-50"
+                      >
+                        <Send className="w-3.5 h-3.5 text-violet-400" />
+                        <span>Send All Clips to n8n</span>
+                      </button>
+                    )}
                   </div>
                 </div>
               )}

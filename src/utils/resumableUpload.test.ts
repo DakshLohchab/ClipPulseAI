@@ -2,6 +2,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import {
   CHUNK_BYTES,
+  DRIVE_CHUNK_BYTES,
   confirmedBytes,
   parseRetryAfterSeconds,
   resumeVideoUpload,
@@ -12,14 +13,23 @@ const done = () => Response.json({ uploadedToYouTube: true, youtubeVideoId: 'tes
 const noDelay = async () => {};
 const sample = new Blob([new Uint8Array(1000)]);
 
-test('checks byte ranges, probes, last chunks and YouTube acknowledgements', () => {
+test('checks byte ranges, probes, last chunks and YouTube/Drive acknowledgements', () => {
   assert.equal(CHUNK_BYTES, 1024 * 1024);
+  assert.equal(DRIVE_CHUNK_BYTES, 2 * 1024 * 1024);
   assert.equal(validUploadRange('bytes */1000', 0), true);
   assert.equal(validUploadRange('bytes */1000', 1), false);
   assert.equal(validUploadRange('bytes 900-999/1000', 100), true);
   assert.equal(validUploadRange('bytes 0-999/1000', 999), false);
   assert.equal(validUploadRange('bytes 0-1000/1000', 1001), false);
   assert.equal(validUploadRange('bytes 900-10/1000', 10), false);
+  assert.equal(
+    validUploadRange(`bytes 0-${DRIVE_CHUNK_BYTES - 1}/${DRIVE_CHUNK_BYTES + 500}`, DRIVE_CHUNK_BYTES, DRIVE_CHUNK_BYTES),
+    true
+  );
+  assert.equal(
+    validUploadRange(`bytes ${DRIVE_CHUNK_BYTES}-${DRIVE_CHUNK_BYTES + 499}/${DRIVE_CHUNK_BYTES + 500}`, 500, DRIVE_CHUNK_BYTES),
+    true
+  );
   assert.equal(confirmedBytes('bytes=0-199'), 200);
   assert.equal(confirmedBytes(null), 0);
   assert.throws(() => confirmedBytes('bytes=1-100'));
