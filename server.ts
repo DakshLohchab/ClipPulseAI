@@ -2,6 +2,7 @@ import { confirmedBytes, validUploadRange } from './src/utils/resumableUpload.ts
 import 'dotenv/config';
 import express from 'express';
 import http from 'http';
+import crypto from 'crypto';
 import path from 'path';
 import fs from 'fs';
 import os from 'os';
@@ -9,6 +10,19 @@ import { spawn } from 'child_process';
 import { fileURLToPath } from 'url';
 import { WebSocketServer, WebSocket } from 'ws';
 import { createServer as createViteServer } from 'vite';
+import {
+  COLAB_WORKER_TTL_MS,
+  MAX_COLAB_RELAY_BYTES,
+  MCP_PROTOCOL_VERSION,
+  MCP_TOOL_DEFINITIONS,
+  isColabWorkerOnline,
+  isValidColabIdentifier,
+  sanitizeColabJobSpec,
+  validateJsonRpcRequest,
+  type ColabBridgeStatus,
+  type ColabRenderJobRecord,
+  type ColabWorkerTelemetry,
+} from './src/utils/colabMcpBridge.ts';
 import {
   GoogleGenAI,
   Modality,
@@ -274,10 +288,80 @@ async function fetchYouTubeMetadata(canonicalUrl: string, videoId: string) {
 // Temporary files for transcoding user-rendered videos
 // ============================================================================
 const TRANSCODE_DIR = path.join(os.tmpdir(), 'clippulse-transcode');
+const COLAB_TMP_DIR = path.resolve(os.tmpdir(), 'clippulse-colab');
 try {
   fs.mkdirSync(TRANSCODE_DIR, { recursive: true });
+  fs.mkdirSync(COLAB_TMP_DIR, { recursive: true });
 } catch {
   // Ignore if already exists
+}
+
+interface ColabPairingSession {
+  sessionId: string;
+  pairingToken: string;
+  createdAt: string;
+  worker: ColabWorkerTelemetry;
+}
+
+const MAX_COLAB_SESSIONS = 60;
+const MAX_COLAB_JOBS = 36;
+const colabSessions = new Map<string, ColabPairingSession>();
+const colabJobs = new Map<string, ColabRenderJobRecord>();
+
+function createEmptyWorkerTelemetry(): ColabWorkerTelemetry {
+  return {
+    connected: false,
+    online: false,
+    gpuName: 'Not connected',
+    vramTotalGb: 0,
+    nvencAvailable: false,
+    cudaVersion: '',
+    googleAccountEmail: '',
+    driveMounted: false,
+    lastHeartbeatAt: null,
+    heartbeatAgeSec: null,
+    workerVersion: '',
+    activeJobId: null,
+    completedJobs: 0,
+  };
+}
+
+function timingSafeTokenMatch(expected: string, candidate: string): boolean {
+  if (!expected || !candidate) return false;
+  const h1 = crypto.createHash('sha256').update(expected).digest();
+  const h2 = crypto.createHash('sha256').update(candidate).digest();
+  return crypto.timingSafeEqual(h1, h2);
+}
+
+function resolveColabArtifactPath(jobId: string, kind: 'source' | 'output'): string | null {
+  if (!isValidColabIdentifier(jobId, 8, 48)) return null;
+  const fileName = `${jobId}_${kind}.mp4`;
+  const resolved = path.resolve(COLAB_TMP_DIR, fileName);
+  if (!resolved.startsWith(COLAB_TMP_DIR + path.sep)) return null;
+  return resolved;
+}
+
+function cleanupColabJobFiles(jobId: string): void {
+  for (const kind of ['source', 'output'] as const) {
+    const p = resolveColabArtifactPath(jobId, kind);
+    if (p) {
+      fs.unlink(p, () => {});
+    }
+  }
+}
+
+function evictOverflowColabState(): void {
+  while (colabJobs.size > MAX_COLAB_JOBS) {
+    const oldestKey = colabJobs.keys().next().value;
+    if (!oldestKey) break;
+    colabJobs.delete(oldestKey);
+    cleanupColabJobFiles(oldestKey);
+  }
+  while (colabSessions.size > MAX_COLAB_SESSIONS) {
+    const oldestSession = colabSessions.keys().next().value;
+    if (!oldestSession) break;
+    colabSessions.delete(oldestSession);
+  }
 }
 
 function runFfmpegAsync(args: string[], timeoutMs = 28000): Promise<void> {
@@ -407,6 +491,10 @@ async function startServer() {
 
   // 1. API Health & Active Model Registry
   app.get('/api/health', (_req, res) => {
+    let onlineWorkers = 0;
+    for (const s of colabSessions.values()) {
+      if (isColabWorkerOnline(s.worker.lastHeartbeatAt)) onlineWorkers += 1;
+    }
     res.json({
       status: 'ok',
       geminiConfigured: Boolean(process.env.GEMINI_API_KEY),
@@ -414,6 +502,8 @@ async function startServer() {
         process.env.YOUTUBE_CLIENT_ID && process.env.YOUTUBE_CLIENT_SECRET
       ),
       youtubeDirectOAuthReady: true,
+      colabMcpReady: true,
+      colabWorkersOnline: onlineWorkers,
       models: {
         clipDiscovery: 'gemini-4-hydrogen (Free Tier)',
         videoAndImageAnalysis: 'gemini-4-hydrogen (Free Tier)',
@@ -2136,6 +2226,619 @@ async function startServer() {
       const classified = classifyGeminiError(err);
       return res.status(classified.status).json({ error: classified.message, code: classified.code });
     }
+  });
+
+  // ============================================================================
+  // Google Colab GPU MCP Bridge (JSON-RPC 2.0 MCP Server + Authenticated Relay)
+  // ============================================================================
+  const resolveBridgeOrigin = (req: express.Request): string => {
+    const forwardedProto = String(req.headers['x-forwarded-proto'] || '').split(',')[0].trim();
+    const proto = forwardedProto || req.protocol || 'https';
+    const host = String(req.headers['x-forwarded-host'] || req.headers.host || `localhost:${PORT}`)
+      .split(',')[0]
+      .trim();
+    return `${proto}://${host}`;
+  };
+
+  const extractColabToken = (req: express.Request): string => {
+    const custom = String(req.headers['x-clippulse-token'] || '').trim();
+    if (custom) return custom;
+    const authHdr = String(req.headers.authorization || '').trim();
+    if (authHdr.toLowerCase().startsWith('bearer ')) {
+      return authHdr.slice(7).trim();
+    }
+    if (req.body && typeof req.body === 'object' && typeof (req.body as { pairingToken?: unknown }).pairingToken === 'string') {
+      return String((req.body as { pairingToken?: string }).pairingToken || '').trim();
+    }
+    return '';
+  };
+
+  const authenticateColabSession = (req: express.Request): ColabPairingSession | null => {
+    const candidateToken = extractColabToken(req);
+    if (!candidateToken) return null;
+    for (const session of colabSessions.values()) {
+      if (timingSafeTokenMatch(session.pairingToken, candidateToken)) {
+        return session;
+      }
+    }
+    return null;
+  };
+
+  const buildSessionStatusPayload = (session: ColabPairingSession, req: express.Request): ColabBridgeStatus => {
+    const nowMs = Date.now();
+    const online = isColabWorkerOnline(session.worker.lastHeartbeatAt, nowMs, COLAB_WORKER_TTL_MS);
+    const heartbeatAgeSec =
+      session.worker.lastHeartbeatAt && Number.isFinite(Date.parse(session.worker.lastHeartbeatAt))
+        ? Math.max(0, Math.round((nowMs - Date.parse(session.worker.lastHeartbeatAt)) / 1000))
+        : null;
+
+    let queuedJobs = 0;
+    let runningJobs = 0;
+    for (const job of colabJobs.values()) {
+      if (job.sessionId !== session.sessionId) continue;
+      if (job.status === 'queued') queuedJobs += 1;
+      if (job.status === 'claimed' || job.status === 'rendering' || job.status === 'encoding') runningJobs += 1;
+    }
+
+    const origin = resolveBridgeOrigin(req);
+    return {
+      sessionId: session.sessionId,
+      mcpUrl: `${origin}/api/mcp`,
+      bridgeBaseUrl: origin,
+      paired: true,
+      worker: {
+        ...session.worker,
+        online,
+        heartbeatAgeSec,
+      },
+      queuedJobs,
+      runningJobs,
+    };
+  };
+
+  const executeMcpTool = (
+    toolName: string,
+    args: Record<string, unknown>,
+    session: ColabPairingSession,
+    req: express.Request
+  ): { isError?: boolean; payload: unknown } => {
+    const origin = resolveBridgeOrigin(req);
+
+    if (toolName === 'colab_get_gpu_status') {
+      return { payload: buildSessionStatusPayload(session, req) };
+    }
+
+    if (toolName === 'colab_list_jobs') {
+      const limit = Math.max(1, Math.min(25, Number(args.limit) || 12));
+      const jobs = Array.from(colabJobs.values())
+        .filter((j) => j.sessionId === session.sessionId)
+        .slice(-limit)
+        .reverse()
+        .map((j) => ({
+          jobId: j.jobId,
+          clipTitle: j.spec.clipTitle,
+          status: j.status,
+          progressPercent: j.progressPercent,
+          stageLabel: j.stageLabel,
+          gpuName: j.gpuName,
+          encoderUsed: j.encoderUsed,
+          outputBytes: j.outputBytes,
+          createdAt: j.createdAt,
+          updatedAt: j.updatedAt,
+        }));
+      return { payload: { sessionId: session.sessionId, jobs } };
+    }
+
+    if (toolName === 'colab_enqueue_render') {
+      const spec = sanitizeColabJobSpec(args as Record<string, unknown>);
+      const jobId = `cjob_${crypto.randomBytes(8).toString('hex')}`;
+      const now = new Date().toISOString();
+      const hasDriveSource = Boolean(spec.driveSourceFileId);
+      const record: ColabRenderJobRecord = {
+        jobId,
+        sessionId: session.sessionId,
+        spec,
+        status: hasDriveSource ? 'queued' : 'awaiting_source',
+        progressPercent: 4,
+        stageLabel: hasDriveSource ? 'Queued for Colab GPU…' : 'Waiting for source video upload…',
+        detailText: hasDriveSource
+          ? `Ready for ${session.worker.gpuName || 'Colab GPU'} via Google Drive`
+          : 'Upload source MP4 slice to dispatch to Colab GPU',
+        hasSourceUploaded: hasDriveSource,
+        sourceBytes: 0,
+        outputBytes: 0,
+        outputMimeType: 'video/mp4',
+        gpuName: session.worker.gpuName || 'Colab GPU',
+        encoderUsed: session.worker.nvencAvailable ? 'h264_nvenc' : 'libx264',
+        error: null,
+        createdAt: now,
+        updatedAt: now,
+      };
+      colabJobs.set(jobId, record);
+      evictOverflowColabState();
+      return { payload: { job: record } };
+    }
+
+    if (toolName === 'colab_claim_next_job') {
+      const now = new Date().toISOString();
+      if (typeof args.gpuName === 'string' && args.gpuName.trim()) {
+        session.worker.gpuName = args.gpuName.trim().slice(0, 64);
+      }
+      if (typeof args.nvencAvailable === 'boolean') {
+        session.worker.nvencAvailable = args.nvencAvailable;
+      }
+      session.worker.connected = true;
+      session.worker.online = true;
+      session.worker.lastHeartbeatAt = now;
+
+      let nextJob: ColabRenderJobRecord | null = null;
+      for (const candidate of colabJobs.values()) {
+        if (candidate.sessionId === session.sessionId && candidate.status === 'queued') {
+          nextJob = candidate;
+          break;
+        }
+      }
+      if (!nextJob) {
+        return { payload: { job: null } };
+      }
+
+      nextJob.status = 'claimed';
+      nextJob.progressPercent = 8;
+      nextJob.stageLabel = `Claimed by ${session.worker.gpuName || 'Colab GPU'}…`;
+      nextJob.gpuName = session.worker.gpuName || 'Colab GPU';
+      nextJob.encoderUsed = session.worker.nvencAvailable ? 'h264_nvenc' : 'libx264';
+      nextJob.updatedAt = now;
+      session.worker.activeJobId = nextJob.jobId;
+
+      return {
+        payload: {
+          job: nextJob,
+          sourceDownloadUrl: `${origin}/api/colab/jobs/${nextJob.jobId}/source`,
+          resultUploadUrl: `${origin}/api/colab/worker/result`,
+        },
+      };
+    }
+
+    if (toolName === 'colab_report_progress') {
+      const jobId = String(args.jobId || '').trim();
+      const job = isValidColabIdentifier(jobId, 8, 48) ? colabJobs.get(jobId) : undefined;
+      if (!job || job.sessionId !== session.sessionId) {
+        return { isError: true, payload: { error: 'Render job not found for this pairing session.' } };
+      }
+      const nextStatus = String(args.status || job.status);
+      if (
+        nextStatus === 'claimed' ||
+        nextStatus === 'rendering' ||
+        nextStatus === 'encoding' ||
+        nextStatus === 'completed' ||
+        nextStatus === 'failed'
+      ) {
+        job.status = nextStatus;
+      }
+      if (typeof args.progressPercent === 'number' && Number.isFinite(args.progressPercent)) {
+        job.progressPercent = Math.max(0, Math.min(100, Math.round(args.progressPercent)));
+      }
+      if (typeof args.stageLabel === 'string' && args.stageLabel.trim()) {
+        job.stageLabel = args.stageLabel.trim().slice(0, 100);
+      }
+      if (typeof args.detailText === 'string') {
+        job.detailText = args.detailText.trim().slice(0, 160);
+      }
+      if (typeof args.encoderUsed === 'string' && args.encoderUsed.trim()) {
+        job.encoderUsed = args.encoderUsed.trim().slice(0, 32);
+      }
+      if (nextStatus === 'failed') {
+        job.error = typeof args.error === 'string' && args.error.trim() ? args.error.trim().slice(0, 320) : 'Colab GPU render failed.';
+        if (session.worker.activeJobId === job.jobId) session.worker.activeJobId = null;
+      }
+      job.updatedAt = new Date().toISOString();
+      return { payload: { ok: true, job } };
+    }
+
+    if (toolName === 'colab_get_job_result') {
+      const jobId = String(args.jobId || '').trim();
+      const job = isValidColabIdentifier(jobId, 8, 48) ? colabJobs.get(jobId) : undefined;
+      if (!job || job.sessionId !== session.sessionId) {
+        return { isError: true, payload: { error: 'Render job not found for this pairing session.' } };
+      }
+      return {
+        payload: {
+          job,
+          artifactUrl: job.status === 'completed' ? `${origin}/api/colab/jobs/${job.jobId}/artifact` : null,
+        },
+      };
+    }
+
+    return { isError: true, payload: { error: `Unknown MCP tool: ${toolName}` } };
+  };
+
+  // Create or verify a pairing session for browser + Colab notebook
+  app.post('/api/colab/pair', (req, res) => {
+    const body = (req.body || {}) as {
+      sessionId?: string;
+      pairingToken?: string;
+      rotate?: boolean;
+    };
+
+    if (
+      !body.rotate &&
+      typeof body.sessionId === 'string' &&
+      typeof body.pairingToken === 'string' &&
+      isValidColabIdentifier(body.sessionId, 8, 64)
+    ) {
+      const existing = colabSessions.get(body.sessionId);
+      if (existing && timingSafeTokenMatch(existing.pairingToken, body.pairingToken)) {
+        return res.json({
+          ...buildSessionStatusPayload(existing, req),
+          pairingToken: existing.pairingToken,
+        });
+      }
+    }
+
+    const sessionId = `csess_${crypto.randomBytes(8).toString('hex')}`;
+    const pairingToken = `cp_gpu_${crypto.randomBytes(24).toString('hex')}`;
+    const newSession: ColabPairingSession = {
+      sessionId,
+      pairingToken,
+      createdAt: new Date().toISOString(),
+      worker: createEmptyWorkerTelemetry(),
+    };
+    colabSessions.set(sessionId, newSession);
+    evictOverflowColabState();
+
+    return res.json({
+      ...buildSessionStatusPayload(newSession, req),
+      pairingToken,
+    });
+  });
+
+  app.get('/api/colab/status', (req, res) => {
+    const session = authenticateColabSession(req);
+    if (!session) {
+      return res.status(401).json({ error: 'Valid Colab pairing token is required.' });
+    }
+    return res.json(buildSessionStatusPayload(session, req));
+  });
+
+  app.post('/api/colab/worker/heartbeat', (req, res) => {
+    const session = authenticateColabSession(req);
+    if (!session) {
+      return res.status(401).json({ error: 'Invalid or expired Colab pairing token.' });
+    }
+    const body = (req.body || {}) as Partial<ColabWorkerTelemetry>;
+    const now = new Date().toISOString();
+    session.worker = {
+      ...session.worker,
+      connected: true,
+      online: true,
+      gpuName: typeof body.gpuName === 'string' && body.gpuName.trim() ? body.gpuName.trim().slice(0, 64) : session.worker.gpuName || 'Colab GPU',
+      vramTotalGb: typeof body.vramTotalGb === 'number' && Number.isFinite(body.vramTotalGb) ? Math.max(0, Math.min(256, body.vramTotalGb)) : session.worker.vramTotalGb,
+      nvencAvailable: typeof body.nvencAvailable === 'boolean' ? body.nvencAvailable : session.worker.nvencAvailable,
+      cudaVersion: typeof body.cudaVersion === 'string' ? body.cudaVersion.trim().slice(0, 24) : session.worker.cudaVersion,
+      googleAccountEmail: typeof body.googleAccountEmail === 'string' ? body.googleAccountEmail.trim().slice(0, 80) : session.worker.googleAccountEmail,
+      driveMounted: typeof body.driveMounted === 'boolean' ? body.driveMounted : session.worker.driveMounted,
+      workerVersion: typeof body.workerVersion === 'string' ? body.workerVersion.trim().slice(0, 24) : session.worker.workerVersion,
+      activeJobId: typeof body.activeJobId === 'string' ? body.activeJobId.slice(0, 48) : null,
+      lastHeartbeatAt: now,
+      heartbeatAgeSec: 0,
+    };
+    return res.json({ ok: true, status: buildSessionStatusPayload(session, req) });
+  });
+
+  app.post('/api/colab/jobs', (req, res) => {
+    const session = authenticateColabSession(req);
+    if (!session) {
+      return res.status(401).json({ error: 'Valid Colab pairing token is required.' });
+    }
+    const body = (req.body || {}) as Record<string, unknown>;
+    const spec = sanitizeColabJobSpec(body);
+    const jobId = `cjob_${crypto.randomBytes(8).toString('hex')}`;
+    const now = new Date().toISOString();
+    const expectSourceUpload = Boolean(body.expectSourceUpload);
+    const readyImmediately = !expectSourceUpload && Boolean(spec.driveSourceFileId);
+
+    const record: ColabRenderJobRecord = {
+      jobId,
+      sessionId: session.sessionId,
+      spec,
+      status: readyImmediately ? 'queued' : 'awaiting_source',
+      progressPercent: readyImmediately ? 5 : 2,
+      stageLabel: readyImmediately
+        ? `Queued for ${session.worker.gpuName || 'Colab GPU'}…`
+        : 'Preparing source stream for Colab GPU…',
+      detailText: readyImmediately
+        ? 'Colab worker is pulling source directly from Google Drive'
+        : 'Transferring clip source footage to Colab GPU relay',
+      hasSourceUploaded: readyImmediately,
+      sourceBytes: 0,
+      outputBytes: 0,
+      outputMimeType: 'video/mp4',
+      gpuName: session.worker.gpuName || 'Colab GPU',
+      encoderUsed: session.worker.nvencAvailable ? 'h264_nvenc' : 'libx264',
+      error: null,
+      createdAt: now,
+      updatedAt: now,
+    };
+    colabJobs.set(jobId, record);
+    evictOverflowColabState();
+    return res.json({ job: record });
+  });
+
+  app.post(
+    '/api/colab/jobs/:jobId/source',
+    express.raw({ type: 'application/octet-stream', limit: '145mb' }),
+    (req, res) => {
+      const session = authenticateColabSession(req);
+      if (!session) {
+        return res.status(401).json({ error: 'Valid Colab pairing token is required.' });
+      }
+      const { jobId } = req.params;
+      if (!isValidColabIdentifier(jobId, 8, 48)) {
+        return res.status(400).json({ error: 'Invalid render job ID.' });
+      }
+      const job = colabJobs.get(jobId);
+      if (!job || job.sessionId !== session.sessionId) {
+        return res.status(404).json({ error: 'Render job not found.' });
+      }
+      const rawBuf = Buffer.isBuffer(req.body) ? req.body : Buffer.alloc(0);
+      if (rawBuf.length < 512 || rawBuf.length > MAX_COLAB_RELAY_BYTES) {
+        return res.status(400).json({ error: 'Source video payload must be between 512 bytes and 140 MB.' });
+      }
+      const destPath = resolveColabArtifactPath(jobId, 'source');
+      if (!destPath) {
+        return res.status(400).json({ error: 'Invalid source storage path.' });
+      }
+      fs.writeFileSync(destPath, rawBuf);
+      job.hasSourceUploaded = true;
+      job.sourceBytes = rawBuf.length;
+      if (job.status === 'awaiting_source') {
+        job.status = 'queued';
+        job.progressPercent = 6;
+        job.stageLabel = `Queued for ${session.worker.gpuName || 'Colab GPU'}…`;
+        job.detailText = `${(rawBuf.length / (1024 * 1024)).toFixed(2)} MB staged for GPU worker`;
+      }
+      job.updatedAt = new Date().toISOString();
+      return res.json({ ok: true, job });
+    }
+  );
+
+  app.get('/api/colab/jobs/:jobId/source', (req, res) => {
+    const session = authenticateColabSession(req);
+    if (!session) {
+      return res.status(401).json({ error: 'Valid Colab pairing token is required.' });
+    }
+    const { jobId } = req.params;
+    const job = isValidColabIdentifier(jobId, 8, 48) ? colabJobs.get(jobId) : undefined;
+    if (!job || job.sessionId !== session.sessionId) {
+      return res.status(404).json({ error: 'Render job not found.' });
+    }
+    const srcPath = resolveColabArtifactPath(jobId, 'source');
+    if (!srcPath || !fs.existsSync(srcPath)) {
+      return res.status(404).json({ error: 'Source binary not available for this job.' });
+    }
+    return res.sendFile(srcPath);
+  });
+
+  app.get('/api/colab/jobs/:jobId', (req, res) => {
+    const session = authenticateColabSession(req);
+    if (!session) {
+      return res.status(401).json({ error: 'Valid Colab pairing token is required.' });
+    }
+    const { jobId } = req.params;
+    const job = isValidColabIdentifier(jobId, 8, 48) ? colabJobs.get(jobId) : undefined;
+    if (!job || job.sessionId !== session.sessionId) {
+      return res.status(404).json({ error: 'Render job not found.' });
+    }
+    return res.json({ job, worker: buildSessionStatusPayload(session, req).worker });
+  });
+
+  app.post('/api/colab/jobs/:jobId/cancel', (req, res) => {
+    const session = authenticateColabSession(req);
+    if (!session) {
+      return res.status(401).json({ error: 'Valid Colab pairing token is required.' });
+    }
+    const { jobId } = req.params;
+    const job = isValidColabIdentifier(jobId, 8, 48) ? colabJobs.get(jobId) : undefined;
+    if (!job || job.sessionId !== session.sessionId) {
+      return res.status(404).json({ error: 'Render job not found.' });
+    }
+    job.status = 'cancelled';
+    job.stageLabel = 'Render cancelled';
+    job.updatedAt = new Date().toISOString();
+    cleanupColabJobFiles(jobId);
+    return res.json({ ok: true, job });
+  });
+
+  app.post(
+    '/api/colab/worker/result',
+    express.raw({ type: 'application/octet-stream', limit: '145mb' }),
+    (req, res) => {
+      const session = authenticateColabSession(req);
+      if (!session) {
+        return res.status(401).json({ error: 'Invalid or expired Colab pairing token.' });
+      }
+      const jobId = String(req.headers['x-clippulse-job-id'] || '').trim();
+      if (!isValidColabIdentifier(jobId, 8, 48)) {
+        return res.status(400).json({ error: 'Valid X-ClipPulse-Job-Id header is required.' });
+      }
+      const job = colabJobs.get(jobId);
+      if (!job || job.sessionId !== session.sessionId) {
+        return res.status(404).json({ error: 'Render job not found for this pairing session.' });
+      }
+      const rawBuf = Buffer.isBuffer(req.body) ? req.body : Buffer.alloc(0);
+      if (rawBuf.length < 512 || rawBuf.length > MAX_COLAB_RELAY_BYTES) {
+        return res.status(400).json({ error: 'Rendered MP4 payload must be between 512 bytes and 140 MB.' });
+      }
+      const outPath = resolveColabArtifactPath(jobId, 'output');
+      if (!outPath) {
+        return res.status(400).json({ error: 'Invalid output artifact path.' });
+      }
+      fs.writeFileSync(outPath, rawBuf);
+      // Clean up temporary source bytes immediately after worker finishes encoding
+      const srcPath = resolveColabArtifactPath(jobId, 'source');
+      if (srcPath) fs.unlink(srcPath, () => {});
+
+      const encoderHdr = String(req.headers['x-clippulse-encoder'] || '').trim().slice(0, 32);
+      const gpuHdr = String(req.headers['x-clippulse-gpu'] || '').trim().slice(0, 64);
+      job.status = 'completed';
+      job.progressPercent = 100;
+      job.outputBytes = rawBuf.length;
+      job.outputMimeType = 'video/mp4';
+      if (encoderHdr) job.encoderUsed = encoderHdr;
+      if (gpuHdr) job.gpuName = gpuHdr;
+      job.stageLabel = `Rendered 1080×1920 MP4 (${job.encoderUsed})`;
+      job.detailText = `${(rawBuf.length / (1024 * 1024)).toFixed(2)} MB delivered from ${job.gpuName}`;
+      job.updatedAt = new Date().toISOString();
+
+      session.worker.completedJobs += 1;
+      if (session.worker.activeJobId === jobId) {
+        session.worker.activeJobId = null;
+      }
+      session.worker.lastHeartbeatAt = job.updatedAt;
+
+      return res.json({ ok: true, job });
+    }
+  );
+
+  app.get('/api/colab/jobs/:jobId/artifact', (req, res) => {
+    const session = authenticateColabSession(req);
+    if (!session) {
+      return res.status(401).json({ error: 'Valid Colab pairing token is required.' });
+    }
+    const { jobId } = req.params;
+    const job = isValidColabIdentifier(jobId, 8, 48) ? colabJobs.get(jobId) : undefined;
+    if (!job || job.sessionId !== session.sessionId) {
+      return res.status(404).json({ error: 'Render job not found.' });
+    }
+    const outPath = resolveColabArtifactPath(jobId, 'output');
+    if (!outPath || !fs.existsSync(outPath)) {
+      return res.status(404).json({ error: 'Rendered GPU MP4 is not ready yet.' });
+    }
+    res.setHeader('Content-Type', 'video/mp4');
+    return res.sendFile(outPath);
+  });
+
+  // Model Context Protocol (MCP) JSON-RPC 2.0 endpoint
+  app.get('/api/mcp', (req, res) => {
+    const origin = resolveBridgeOrigin(req);
+    res.json({
+      name: 'clippulse-colab-mcp',
+      version: '1.0.0',
+      protocolVersion: MCP_PROTOCOL_VERSION,
+      endpoint: `${origin}/api/mcp`,
+      transport: 'streamable-http-jsonrpc',
+      authentication: 'X-ClipPulse-Token or Authorization: Bearer <pairingToken>',
+      tools: MCP_TOOL_DEFINITIONS.map((t) => ({ name: t.name, description: t.description })),
+    });
+  });
+
+  app.post('/api/mcp', (req, res) => {
+    const validated = validateJsonRpcRequest(req.body);
+    if (!validated.ok) {
+      return res.status(400).json({
+        jsonrpc: '2.0',
+        id: validated.id,
+        error: { code: validated.code, message: validated.message },
+      });
+    }
+
+    const { id, method, params = {} } = validated.req;
+
+    if (method === 'initialize') {
+      return res.json({
+        jsonrpc: '2.0',
+        id,
+        result: {
+          protocolVersion: MCP_PROTOCOL_VERSION,
+          capabilities: {
+            tools: { listChanged: false },
+            resources: { listChanged: false },
+          },
+          serverInfo: {
+            name: 'clippulse-colab-mcp',
+            version: '1.0.0',
+          },
+        },
+      });
+    }
+
+    if (method === 'notifications/initialized') {
+      return res.status(202).json({});
+    }
+
+    if (method === 'ping') {
+      return res.json({ jsonrpc: '2.0', id, result: {} });
+    }
+
+    if (method === 'tools/list') {
+      return res.json({
+        jsonrpc: '2.0',
+        id,
+        result: { tools: MCP_TOOL_DEFINITIONS },
+      });
+    }
+
+    if (method === 'resources/list') {
+      return res.json({
+        jsonrpc: '2.0',
+        id,
+        result: {
+          resources: [
+            {
+              uri: 'colab://gpu/status',
+              name: 'Google Colab GPU Telemetry',
+              mimeType: 'application/json',
+              description: 'Live NVIDIA GPU, NVENC availability, and Google Drive mount state.',
+            },
+            {
+              uri: 'colab://jobs',
+              name: 'Colab GPU Render Queue',
+              mimeType: 'application/json',
+              description: 'Queued and active 9:16 vertical Short rendering jobs.',
+            },
+          ],
+        },
+      });
+    }
+
+    if (method === 'tools/call') {
+      const session = authenticateColabSession(req);
+      if (!session) {
+        return res.status(401).json({
+          jsonrpc: '2.0',
+          id,
+          error: {
+            code: -32001,
+            message: 'Unauthorized: Provide valid X-ClipPulse-Token or Authorization: Bearer <pairingToken>.',
+          },
+        });
+      }
+      const toolName = typeof params.name === 'string' ? params.name.trim() : '';
+      const toolArgs =
+        params.arguments && typeof params.arguments === 'object' && !Array.isArray(params.arguments)
+          ? (params.arguments as Record<string, unknown>)
+          : {};
+      const toolResult = executeMcpTool(toolName, toolArgs, session, req);
+      return res.json({
+        jsonrpc: '2.0',
+        id,
+        result: {
+          isError: Boolean(toolResult.isError),
+          content: [
+            {
+              type: 'text',
+              text: JSON.stringify(toolResult.payload),
+            },
+          ],
+        },
+      });
+    }
+
+    return res.status(404).json({
+      jsonrpc: '2.0',
+      id,
+      error: { code: -32601, message: `MCP method not found: ${method}` },
+    });
   });
 
   // Frontend serving (Vite dev middleware or built dist/)

@@ -75,6 +75,9 @@ import {
   YOUTUBE_API_ENABLE_URL,
 } from './utils/googleApiClient';
 import { renderVerticalShortVideo } from './utils/videoRenderer';
+import type { RenderProgressEvent } from './utils/renderProgress';
+import type { ColabBridgeStatus } from './utils/colabMcpBridge';
+import { fetchColabBridgeStatus, getPreferColabGpu } from './utils/colabClient';
 
 const TEST_STORAGE_KEY = 'clippulse_test_workspace_v1';
 
@@ -156,14 +159,21 @@ export default function App() {
   const [youtubeToken, setYoutubeToken] = useState<string | null>(() => getCachedYouTubeToken());
   const [driveRefreshNonce, setDriveRefreshNonce] = useState(0);
   const [projectSourceVideos, setProjectSourceVideos] = useState<
-    Record<string, { url: string; fileName: string }>
+    Record<string, { url: string; fileName: string; driveFileId?: string }>
   >({});
+  const [colabStatus, setColabStatus] = useState<ColabBridgeStatus | null>(null);
+  const [preferColabGpu, setPreferColabGpuState] = useState<boolean>(() => getPreferColabGpu());
 
-  const handleAttachProjectSourceVideo = (projectId: string, url: string, fileName: string) => {
+  const handleAttachProjectSourceVideo = (
+    projectId: string,
+    url: string,
+    fileName: string,
+    driveFileId?: string
+  ) => {
     if (!projectId || !url) return;
     setProjectSourceVideos((prev) => ({
       ...prev,
-      [projectId]: { url, fileName },
+      [projectId]: { url, fileName, driveFileId },
     }));
   };
 
@@ -198,6 +208,9 @@ export default function App() {
 
   useEffect(() => {
     void fetchApiHealth();
+    void fetchColabBridgeStatus()
+      .then((res) => setColabStatus(res.status))
+      .catch(() => {});
   }, []);
 
   // Load Test Mode seed or saved workspace
@@ -1007,7 +1020,11 @@ export default function App() {
     ytToken: string | null;
     renderedBlob?: Blob | null;
     videoMimeType?: string;
+    signal?: AbortSignal;
+    phasePercentStart?: number;
+    sourceLabel?: string;
     onProgress?: (stage: string) => void;
+    onProgressEvent?: (ev: RenderProgressEvent) => void;
   }): Promise<{
     mode: 'youtube' | 'sandbox';
     uploadedToYouTube: boolean;
@@ -1023,22 +1040,39 @@ export default function App() {
       scheduledFor,
       ytToken,
       renderedBlob,
+      signal,
+      phasePercentStart = 0,
+      sourceLabel,
       onProgress,
+      onProgressEvent,
     } = params;
     const videoMimeType = (params.videoMimeType || 'video/webm').split(';')[0] || 'video/webm';
 
+    if (signal?.aborted) {
+      throw new DOMException('Render aborted by user.', 'AbortError');
+    }
+
     const fetchWithTimeout = async (url: string, init: RequestInit, timeoutMs: number, stepName: string) => {
+      if (signal?.aborted) {
+        throw new DOMException(`${stepName} cancelled.`, 'AbortError');
+      }
       const controller = new AbortController();
+      const onExtAbort = () => controller.abort();
+      signal?.addEventListener('abort', onExtAbort, { once: true });
       const timer = window.setTimeout(() => controller.abort(), timeoutMs);
       try {
         return await fetch(url, { ...init, signal: controller.signal });
       } catch (err) {
         if (err instanceof DOMException && err.name === 'AbortError') {
+          if (signal?.aborted) {
+            throw new DOMException(`${stepName} cancelled.`, 'AbortError');
+          }
           throw new Error(`${stepName} timed out after ${Math.round(timeoutMs / 1000)}s. Please retry.`);
         }
         throw err;
       } finally {
         window.clearTimeout(timer);
+        signal?.removeEventListener('abort', onExtAbort);
       }
     };
 
@@ -1057,7 +1091,11 @@ export default function App() {
           scheduledFor,
           renderedBlob,
           videoMimeType,
+          signal,
+          phasePercentStart,
+          sourceLabel,
           onProgress,
+          onProgressEvent,
         });
       } catch (ytErr) {
         const msg = ytErr instanceof Error ? ytErr.message : 'YouTube upload failed.';
@@ -1102,6 +1140,109 @@ export default function App() {
     };
   };
 
+  const saveRenderedVideoToDriveAndFetch = async (params: {
+    clipTitle: string;
+    clipId: string;
+    blob: Blob;
+    mimeType: string;
+    signal?: AbortSignal;
+    onProgress?: (stage: string) => void;
+    onProgressEvent?: (ev: RenderProgressEvent) => void;
+  }): Promise<{
+    driveFile: DriveFileItem;
+    uploadBlob: Blob;
+    uploadMime: string;
+  } | null> => {
+    const activeDriveToken = driveToken || getCachedDriveToken();
+    if (!activeDriveToken) return null;
+
+    const ext = params.mimeType.includes('mp4') ? 'mp4' : 'webm';
+    const slug = (params.clipTitle || params.clipId)
+      .replace(/#shorts/gi, '')
+      .replace(/[^a-zA-Z0-9_-]+/g, '_')
+      .replace(/^_+|_+$/g, '')
+      .slice(0, 36);
+    const driveFileName = `ClipPulse_${slug || params.clipId}_9x16.${ext}`;
+
+    params.onProgress?.(`Saving "${driveFileName}" to Google Drive...`);
+    params.onProgressEvent?.({
+      phase: 'saving-drive',
+      phasePercent: 3,
+      stageLabel: 'Saving 9:16 MP4 to Google Drive…',
+      detailText: `Uploading ${(params.blob.size / (1024 * 1024)).toFixed(2)} MB to your Drive`,
+      bytesUploaded: 0,
+      bytesTotal: params.blob.size,
+    });
+
+    const savedDriveFile = await uploadDriveBinaryFileDirect(
+      activeDriveToken,
+      driveFileName,
+      params.blob,
+      params.mimeType,
+      {
+        signal: params.signal,
+        onProgress: ({ percent, loadedBytes, totalBytes }) => {
+          params.onProgress?.(`Saving MP4 to Google Drive (${percent}%)...`);
+          params.onProgressEvent?.({
+            phase: 'saving-drive',
+            phasePercent: percent,
+            stageLabel: `Saving MP4 to Google Drive (${percent}%)`,
+            detailText: `Archiving "${driveFileName}" on Drive before YouTube upload`,
+            bytesUploaded: loadedBytes,
+            bytesTotal: totalBytes,
+          });
+        },
+      }
+    );
+
+    setDriveRefreshNonce((n) => n + 1);
+    if (params.signal?.aborted) {
+      throw new DOMException('Render aborted by user.', 'AbortError');
+    }
+
+    params.onProgress?.(`Pulling "${savedDriveFile.name || driveFileName}" from Drive for YouTube...`);
+    params.onProgressEvent?.({
+      phase: 'uploading',
+      phasePercent: 2,
+      stageLabel: 'Fetching MP4 from Google Drive…',
+      detailText: `Preparing "${savedDriveFile.name || driveFileName}" for YouTube upload`,
+      bytesUploaded: 0,
+      bytesTotal: params.blob.size,
+    });
+
+    let driveRoundtripBlob = params.blob;
+    try {
+      const fetched = await downloadDriveFileBlobDirect(activeDriveToken, savedDriveFile.id, {
+        signal: params.signal,
+        onProgress: ({ percent, loadedBytes, totalBytes }) => {
+          const mappedPct = Math.max(3, Math.min(14, Math.round((percent / 100) * 14)));
+          params.onProgressEvent?.({
+            phase: 'uploading',
+            phasePercent: mappedPct,
+            stageLabel: `Transferring MP4 from Google Drive (${percent}%)`,
+            detailText: `Streaming verified file "${savedDriveFile.name || driveFileName}" to YouTube`,
+            bytesUploaded: loadedBytes,
+            bytesTotal: totalBytes,
+          });
+        },
+      });
+      if (fetched && fetched.size >= 100) {
+        driveRoundtripBlob = fetched;
+      }
+    } catch (dlErr) {
+      if (params.signal?.aborted || (dlErr instanceof DOMException && dlErr.name === 'AbortError')) {
+        throw dlErr;
+      }
+      // Keep rendered binary if Drive alt=media download is transiently rate-limited right after upload
+    }
+
+    return {
+      driveFile: savedDriveFile,
+      uploadBlob: driveRoundtripBlob,
+      uploadMime: params.mimeType,
+    };
+  };
+
   const handleScheduleOrPublishClip = async (
     clip: GeneratedClip,
     options: {
@@ -1114,12 +1255,17 @@ export default function App() {
       videoStartsAtClipStart?: boolean;
       project?: VideoProject;
       preRenderedVideo?: { blob: Blob; mimeType: string } | null;
+      preSavedDriveFile?: DriveFileItem | null;
+      autoSaveToDrive?: boolean;
       stayInStudio?: boolean;
+      signal?: AbortSignal;
       onProgress?: (stage: string) => void;
+      onProgressEvent?: (ev: RenderProgressEvent) => void;
     }
   ) => {
     setGlobalError(null);
     const ytToken = youtubeToken || getCachedYouTubeToken();
+    const activeDriveToken = driveToken || getCachedDriveToken();
     const parentProject = options.project || projects.find((p) => p.id === clip.projectId) || null;
     const safeMeta = applyCopyrightSafeMetadata(clip, parentProject?.channelName);
     const attachedSourceUrl =
@@ -1128,15 +1274,19 @@ export default function App() {
     try {
       let renderedBlob: Blob | null = options.preRenderedVideo?.blob ?? null;
       let videoMimeType = options.preRenderedVideo?.mimeType || 'video/webm';
+      let savedDriveFile: DriveFileItem | null = options.preSavedDriveFile ?? null;
 
       if (ytToken && !options.publishNow && !(Date.parse(options.scheduledFor || '') > Date.now())) {
         throw new Error('Select a future time for scheduled uploads.');
       }
       if (ytToken && !renderedBlob) {
-        options.onProgress?.('Step 1/3 · Rendering 9:16 vertical Short...');
+        options.onProgress?.('Rendering 9:16 vertical Short...');
         setGlobalNotice(
-          `Rendering 9:16 video for "${safeMeta.title}" and uploading directly to YouTube...`
+          activeDriveToken
+            ? `Rendering 9:16 MP4 for "${safeMeta.title}", saving to Google Drive, and uploading to YouTube...`
+            : `Rendering 9:16 video for "${safeMeta.title}" and uploading directly to YouTube...`
         );
+        const attachedEntry = projectSourceVideos[clip.projectId];
         const rendered = await renderVerticalShortVideo({
           clip: {
             ...clip,
@@ -1146,12 +1296,33 @@ export default function App() {
           project: parentProject,
           uploadedVideoEl: options.uploadedVideoEl,
           sourceVideoUrl: attachedSourceUrl,
+          driveSourceFileId: attachedEntry?.driveFileId,
+          driveSourceFileName: attachedEntry?.fileName,
           hasUploadedVideo: Boolean(options.hasUploadedVideo || attachedSourceUrl),
           videoStartsAtClipStart: options.videoStartsAtClipStart,
+          signal: options.signal,
           onProgress: options.onProgress,
+          onProgressEvent: options.onProgressEvent,
         });
         renderedBlob = rendered.blob;
         videoMimeType = rendered.mimeType;
+
+        if (activeDriveToken && options.autoSaveToDrive !== false) {
+          const driveStep = await saveRenderedVideoToDriveAndFetch({
+            clipTitle: safeMeta.title,
+            clipId: clip.id,
+            blob: renderedBlob,
+            mimeType: videoMimeType,
+            signal: options.signal,
+            onProgress: options.onProgress,
+            onProgressEvent: options.onProgressEvent,
+          });
+          if (driveStep) {
+            savedDriveFile = driveStep.driveFile;
+            renderedBlob = driveStep.uploadBlob;
+            videoMimeType = driveStep.uploadMime;
+          }
+        }
       }
 
       const data = await executeYouTubePublish({
@@ -1163,11 +1334,34 @@ export default function App() {
         ytToken,
         renderedBlob,
         videoMimeType,
+        signal: options.signal,
+        phasePercentStart: savedDriveFile ? 15 : 0,
+        sourceLabel: savedDriveFile?.name,
         onProgress: options.onProgress,
+        onProgressEvent: options.onProgressEvent,
       });
 
       const now = new Date().toISOString();
       const isRealYouTube = data.mode === 'youtube' && Boolean(data.uploadedToYouTube);
+      let enrichedLog = data.requestLog || '{}';
+      if (savedDriveFile?.id) {
+        try {
+          const parsedLog = JSON.parse(enrichedLog) as Record<string, unknown>;
+          enrichedLog = JSON.stringify(
+            {
+              ...parsedLog,
+              driveFileId: savedDriveFile.id,
+              driveFileName: savedDriveFile.name,
+              driveWebViewLink: savedDriveFile.webViewLink || null,
+            },
+            null,
+            2
+          );
+        } catch {
+          // keep original log
+        }
+      }
+
       const newPost: ScheduledPost = {
         id: `post_${Date.now().toString(36)}`,
         ownerId: currentOwnerId,
@@ -1182,7 +1376,7 @@ export default function App() {
         status: data.status === 'published' ? 'published' : 'scheduled',
         publishMode: isRealYouTube ? 'youtube' : 'sandbox',
         youtubeVideoId: data.youtubeVideoId,
-        apiRequestLog: data.requestLog || '{}',
+        apiRequestLog: enrichedLog,
         createdAt: now,
         updatedAt: now,
       };
@@ -1213,7 +1407,9 @@ export default function App() {
           ? 'Check processing and visibility in YouTube Studio.'
           : 'Check the scheduled release in YouTube Studio.';
         setGlobalNotice(
-          `Uploaded "${safeMeta.title}" to YouTube (ID: ${data.youtubeVideoId}). ${visibilityHint}`
+          savedDriveFile
+            ? `Saved "${savedDriveFile.name}" to Google Drive & uploaded to YouTube (ID: ${data.youtubeVideoId}). ${visibilityHint}`
+            : `Uploaded "${safeMeta.title}" to YouTube (ID: ${data.youtubeVideoId}). ${visibilityHint}`
         );
       } else {
         setGlobalNotice(
@@ -1224,7 +1420,14 @@ export default function App() {
       if (!options.stayInStudio) {
         setActiveSection('scheduler');
       }
-      return data;
+      return {
+        ...data,
+        driveFileId: savedDriveFile?.id,
+        driveFileUrl: savedDriveFile?.webViewLink,
+        driveFileName: savedDriveFile?.name,
+        fileSizeBytes: renderedBlob?.size,
+        mimeType: videoMimeType,
+      };
     } catch (err) {
       setGlobalNotice(null);
       const msg = err instanceof Error ? err.message : 'YouTube publish request failed.';
@@ -1233,7 +1436,20 @@ export default function App() {
     }
   };
 
-  const handlePublishQueuedNow = async (post: ScheduledPost) => {
+  const handlePublishQueuedNow = async (
+    post: ScheduledPost,
+    options?: {
+      signal?: AbortSignal;
+      onProgress?: (stage: string) => void;
+      onProgressEvent?: (ev: RenderProgressEvent) => void;
+    }
+  ): Promise<{
+    youtubeVideoId?: string;
+    driveFileUrl?: string;
+    driveFileName?: string;
+    fileSizeBytes?: number;
+    mimeType?: string;
+  }> => {
     setGlobalError(null);
     if (post.publishMode === 'youtube' && post.youtubeVideoId) {
       throw new Error('Already uploaded. Manage this video in YouTube Studio.');
@@ -1241,14 +1457,21 @@ export default function App() {
     const clip = clips.find((c) => c.id === post.clipId);
     const parentProject = projects.find((p) => p.id === post.projectId) || null;
     const ytToken = youtubeToken || getCachedYouTubeToken();
+    const activeDriveToken = driveToken || getCachedDriveToken();
 
     try {
       let renderedBlob: Blob | null = null;
       let videoMimeType = 'video/webm';
+      let savedDriveFile: DriveFileItem | null = null;
 
       if (ytToken && clip) {
-        const attachedSourceUrl = projectSourceVideos[clip.projectId]?.url || null;
-        setGlobalNotice(`Rendering 9:16 video for "${post.title}" and uploading to YouTube...`);
+        const attachedEntry = projectSourceVideos[clip.projectId];
+        const attachedSourceUrl = attachedEntry?.url || null;
+        setGlobalNotice(
+          activeDriveToken
+            ? `Rendering 9:16 MP4 for "${post.title}", saving to Google Drive, and uploading to YouTube...`
+            : `Rendering 9:16 video for "${post.title}" and uploading to YouTube...`
+        );
         const rendered = await renderVerticalShortVideo({
           clip: {
             ...clip,
@@ -1257,11 +1480,38 @@ export default function App() {
           },
           project: parentProject,
           sourceVideoUrl: attachedSourceUrl,
+          driveSourceFileId: attachedEntry?.driveFileId,
+          driveSourceFileName: attachedEntry?.fileName,
           hasUploadedVideo: Boolean(attachedSourceUrl),
-          onProgress: (stage) => setGlobalNotice(`${post.title}: ${stage}`),
+          signal: options?.signal,
+          onProgress: (stage) => {
+            setGlobalNotice(`${post.title}: ${stage}`);
+            options?.onProgress?.(stage);
+          },
+          onProgressEvent: options?.onProgressEvent,
         });
         renderedBlob = rendered.blob;
         videoMimeType = rendered.mimeType;
+
+        if (activeDriveToken) {
+          const driveStep = await saveRenderedVideoToDriveAndFetch({
+            clipTitle: post.title,
+            clipId: clip.id,
+            blob: renderedBlob,
+            mimeType: videoMimeType,
+            signal: options?.signal,
+            onProgress: (stage) => {
+              setGlobalNotice(`${post.title}: ${stage}`);
+              options?.onProgress?.(stage);
+            },
+            onProgressEvent: options?.onProgressEvent,
+          });
+          if (driveStep) {
+            savedDriveFile = driveStep.driveFile;
+            renderedBlob = driveStep.uploadBlob;
+            videoMimeType = driveStep.uploadMime;
+          }
+        }
       }
 
       const data = await executeYouTubePublish({
@@ -1272,7 +1522,14 @@ export default function App() {
         ytToken,
         renderedBlob,
         videoMimeType,
-        onProgress: (stage) => setGlobalNotice(`${post.title}: ${stage}`),
+        signal: options?.signal,
+        phasePercentStart: savedDriveFile ? 15 : 0,
+        sourceLabel: savedDriveFile?.name,
+        onProgress: (stage) => {
+          setGlobalNotice(`${post.title}: ${stage}`);
+          options?.onProgress?.(stage);
+        },
+        onProgressEvent: options?.onProgressEvent,
       });
 
       const isRealYouTube = data.mode === 'youtube' && Boolean(data.uploadedToYouTube);
@@ -1301,10 +1558,19 @@ export default function App() {
 
       setGlobalNotice(
         isRealYouTube
-          ? `Uploaded "${post.title}" directly to YouTube (ID: ${updatedPost.youtubeVideoId}).`
+          ? savedDriveFile
+            ? `Saved "${savedDriveFile.name}" to Google Drive & uploaded "${post.title}" to YouTube (ID: ${updatedPost.youtubeVideoId}).`
+            : `Uploaded "${post.title}" directly to YouTube (ID: ${updatedPost.youtubeVideoId}).`
           : `Simulated "${post.title}" in Sandbox Mode. Connect YouTube Channel to upload live.`
       );
       setTimeout(() => setGlobalNotice(null), 8000);
+      return {
+        youtubeVideoId: updatedPost.youtubeVideoId,
+        driveFileUrl: savedDriveFile?.webViewLink,
+        driveFileName: savedDriveFile?.name,
+        fileSizeBytes: renderedBlob?.size,
+        mimeType: videoMimeType,
+      };
     } catch (err) {
       setGlobalNotice(null);
       const msg = err instanceof Error ? err.message : 'YouTube upload failed.';
@@ -1391,7 +1657,7 @@ export default function App() {
       const targetProjectId = targetClip?.projectId || selectedProjectId || projects[0]?.id;
       if (!targetProjectId) throw new Error('Create a project before attaching video.');
       const blob = await downloadDriveFileBlobDirect(driveToken, file.id);
-      handleAttachProjectSourceVideo(targetProjectId, URL.createObjectURL(blob), file.name);
+      handleAttachProjectSourceVideo(targetProjectId, URL.createObjectURL(blob), file.name, file.id);
       if (navigateToStudio) {
         setSelectedProjectId(targetProjectId);
         if (targetClip) setSelectedClipId(targetClip.id);
@@ -1414,7 +1680,9 @@ export default function App() {
       privacyStatus?: PrivacyStatus;
       scheduledFor?: string;
       stayInStudio?: boolean;
+      signal?: AbortSignal;
       onProgress?: (stage: string) => void;
+      onProgressEvent?: (ev: RenderProgressEvent) => void;
     }
   ) => {
     if (!driveToken) {
@@ -1429,11 +1697,27 @@ export default function App() {
       throw new Error('Select or generate a clip first so YouTube has title and Shorts metadata.');
     }
     const privacy = options?.privacyStatus || settings.defaultPrivacy || 'public';
-    if (!window.confirm(
-      `Upload the entire file "${file.name}" to YouTube as ${privacy}? This skips cropping and trimming. For a Short from a longer video, choose Use as source instead.`
-    )) return;
     options?.onProgress?.(`Fetching "${file.name}" from Google Drive...`);
-    const driveBlob = await downloadDriveFileBlobDirect(driveToken, file.id);
+    options?.onProgressEvent?.({
+      phase: 'uploading',
+      phasePercent: 2,
+      stageLabel: `Fetching "${file.name}" from Google Drive…`,
+      detailText: 'Downloading binary MP4 directly from your Google Drive.',
+    });
+    const driveBlob = await downloadDriveFileBlobDirect(driveToken, file.id, {
+      signal: options?.signal,
+      onProgress: ({ percent, loadedBytes, totalBytes }) => {
+        const mappedPct = Math.max(3, Math.min(20, Math.round((percent / 100) * 20)));
+        options?.onProgressEvent?.({
+          phase: 'uploading',
+          phasePercent: mappedPct,
+          stageLabel: `Fetching "${file.name}" from Drive (${percent}%)`,
+          detailText: 'Streaming Drive MP4 directly before YouTube upload.',
+          bytesUploaded: loadedBytes,
+          bytesTotal: totalBytes,
+        });
+      },
+    });
     const resolvedMime =
       file.mimeType && file.mimeType.startsWith('video/')
         ? file.mimeType
@@ -1446,8 +1730,11 @@ export default function App() {
       scheduledFor: options?.scheduledFor,
       publishNow: !options?.scheduledFor,
       preRenderedVideo: { blob: driveBlob, mimeType: resolvedMime },
+      preSavedDriveFile: file,
       stayInStudio: options?.stayInStudio ?? true,
+      signal: options?.signal,
       onProgress: options?.onProgress,
+      onProgressEvent: options?.onProgressEvent,
     });
   };
 
@@ -1732,6 +2019,9 @@ export default function App() {
               driveRefreshNonce={driveRefreshNonce}
               projectSourceVideos={projectSourceVideos}
               onAttachProjectSourceVideo={handleAttachProjectSourceVideo}
+              colabStatus={colabStatus}
+              preferColabGpu={preferColabGpu}
+              onOpenColabSettings={() => setActiveSection('settings')}
               connectedChannelTitle={settings.youtubeChannelTitle}
               onConnectYouTube={() => handleGoogleSignIn('youtube')}
               onConnectDrive={() => handleGoogleSignIn('drive')}
@@ -1761,6 +2051,8 @@ export default function App() {
               posts={posts}
               clips={clips}
               projects={projects}
+              activeClipId={selectedClipId}
+              onSelectClip={setSelectedClipId}
               hasYouTubeToken={Boolean(youtubeToken)}
               driveAccessToken={driveToken}
               driveRefreshNonce={driveRefreshNonce}
@@ -1781,18 +2073,24 @@ export default function App() {
               hasYouTubeToken={Boolean(youtubeToken)}
               clips={clips}
               projects={projects}
+              activeClipId={selectedClipId}
+              onSelectClip={setSelectedClipId}
               projectSourceVideos={projectSourceVideos}
               onAttachProjectSourceVideo={handleAttachProjectSourceVideo}
               onConnectDrive={() => handleGoogleSignIn('drive')}
               onConnectYouTube={() => handleGoogleSignIn('youtube')}
               onRequestSaveToDrive={requestSaveExportToDrive}
               onRequestSaveVideoToDrive={requestSaveVideoToDrive}
+              onPublishClipThroughDrive={handleScheduleOrPublishClip}
               onLoadVideoToStudio={(file, clip) => handleLoadDriveVideoToStudio(file, true, clip)}
-              onUploadDriveVideoToYouTube={(file, clip, privacy) =>
+              onUploadDriveVideoToYouTube={(file, clip, privacy, opts) =>
                 handleUploadDriveFileToYouTube(file, {
                   clip,
                   privacyStatus: privacy,
                   stayInStudio: false,
+                  signal: opts?.signal,
+                  onProgress: opts?.onProgress,
+                  onProgressEvent: opts?.onProgressEvent,
                 })
               }
               onRequestDeleteFromDrive={requestDeleteFromDrive}
@@ -1804,6 +2102,13 @@ export default function App() {
             <SettingsView
               settings={settings}
               apiHealth={apiHealth}
+              driveAccessToken={driveToken}
+              onConnectDrive={() => handleGoogleSignIn('drive')}
+              onSaveExportToDrive={requestSaveExportToDrive}
+              onColabBridgeChanged={(nextStatus, nextPrefer) => {
+                setColabStatus(nextStatus);
+                setPreferColabGpuState(nextPrefer);
+              }}
               onSaveSettings={handleSaveSettings}
               onConnectYouTube={() => handleGoogleSignIn('youtube')}
               onDisconnectYouTube={handleDisconnectYouTube}

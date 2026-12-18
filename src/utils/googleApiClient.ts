@@ -6,6 +6,7 @@ import {
   hasYouTubeUploadScope,
   normalizeUploadVideoMimeType,
 } from './studioLogic';
+import type { RenderProgressEvent } from './renderProgress';
 
 export const OAUTH_GCP_PROJECT_ID = firebaseConfig.projectId || 'gen-lang-client-0353381833';
 export const YOUTUBE_API_ENABLE_URL = `https://console.cloud.google.com/apis/library/youtube.googleapis.com?project=${encodeURIComponent(
@@ -32,19 +33,33 @@ async function fetchWithTimeout(
   url: string,
   init: RequestInit,
   timeoutMs: number,
-  stepLabel: string
+  stepLabel: string,
+  externalSignal?: AbortSignal
 ): Promise<Response> {
+  if (externalSignal?.aborted) {
+    throw new DOMException(`${stepLabel} cancelled.`, 'AbortError');
+  }
   const controller = new AbortController();
-  const timer = window.setTimeout(() => controller.abort(), timeoutMs);
+  let timedOut = false;
+  const onExternalAbort = () => controller.abort();
+  externalSignal?.addEventListener('abort', onExternalAbort, { once: true });
+  const timer = window.setTimeout(() => {
+    timedOut = true;
+    controller.abort();
+  }, timeoutMs);
   try {
     return await fetch(url, { ...init, signal: controller.signal });
   } catch (err) {
     if (err instanceof DOMException && err.name === 'AbortError') {
+      if (externalSignal?.aborted && !timedOut) {
+        throw new DOMException(`${stepLabel} cancelled.`, 'AbortError');
+      }
       throw new Error(`${stepLabel} timed out after ${Math.round(timeoutMs / 1000)}s. Please retry.`);
     }
     throw err;
   } finally {
     window.clearTimeout(timer);
+    externalSignal?.removeEventListener('abort', onExternalAbort);
   }
 }
 
@@ -192,7 +207,11 @@ export async function uploadShortToYouTubeDirect(params: {
   scheduledFor?: string;
   renderedBlob: Blob;
   videoMimeType?: string;
+  signal?: AbortSignal;
+  phasePercentStart?: number;
+  sourceLabel?: string;
   onProgress?: (stage: string) => void;
+  onProgressEvent?: (ev: RenderProgressEvent) => void;
 }): Promise<DirectYouTubeUploadResult> {
   const {
     accessToken,
@@ -202,7 +221,11 @@ export async function uploadShortToYouTubeDirect(params: {
     privacyStatus,
     scheduledFor,
     renderedBlob,
+    signal,
+    phasePercentStart = 0,
+    sourceLabel,
     onProgress,
+    onProgressEvent,
   } = params;
 
   const cleanToken = String(accessToken || '').trim();
@@ -212,6 +235,14 @@ export async function uploadShortToYouTubeDirect(params: {
   if (!renderedBlob || renderedBlob.size < 100) {
     throw new Error('Rendered 9:16 video was empty. Please retry rendering.');
   }
+  if (signal?.aborted) {
+    throw new DOMException('YouTube upload cancelled.', 'AbortError');
+  }
+
+  const mapPhasePct = (rawPct: number) => {
+    const start = Math.max(0, Math.min(80, phasePercentStart));
+    return Math.min(100, Math.round(start + ((100 - start) * Math.max(0, Math.min(100, rawPct))) / 100));
+  };
 
   const safeMime = normalizeUploadVideoMimeType(params.videoMimeType || renderedBlob.type);
   const payload = buildYouTubePublishPayload(
@@ -222,34 +253,77 @@ export async function uploadShortToYouTubeDirect(params: {
     throw new Error('The scheduled time has passed. Choose a future time.');
   }
   onProgress?.('Opening YouTube upload session…');
+  onProgressEvent?.({
+    phase: 'uploading',
+    phasePercent: mapPhasePct(6),
+    stageLabel: 'Opening YouTube upload session…',
+    detailText: sourceLabel
+      ? `Transferring ${sourceLabel} from Drive (${(renderedBlob.size / (1024 * 1024)).toFixed(2)} MB)`
+      : `Preparing ${(renderedBlob.size / (1024 * 1024)).toFixed(2)} MB resumable transfer`,
+    bytesUploaded: 0,
+    bytesTotal: renderedBlob.size,
+  });
   const headers = { 'X-Google-Access-Token': cleanToken };
-  const init = await fetchWithTimeout('/api/youtube/publish/init', {
-    method: 'POST',
-    headers: { ...headers, 'Content-Type': 'application/json' },
-    body: JSON.stringify({
-      title, description, hashtags, privacyStatus, scheduledFor,
-      videoSize: renderedBlob.size, videoMimeType: safeMime,
-    }),
-  }, 30000, 'YouTube upload setup');
+  const init = await fetchWithTimeout(
+    '/api/youtube/publish/init',
+    {
+      method: 'POST',
+      headers: { ...headers, 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        title,
+        description,
+        hashtags,
+        privacyStatus,
+        scheduledFor,
+        videoSize: renderedBlob.size,
+        videoMimeType: safeMime,
+      }),
+    },
+    30000,
+    'YouTube upload setup',
+    signal
+  );
   const session = await init.json().catch(() => null);
   if (!init.ok || session?.mode !== 'youtube' || !session.uploadSessionUrl) {
     if (init.status === 401) throw new Error('YouTube session expired. Reconnect YouTube.');
     throw new Error(session?.error || 'Could not open a YouTube upload session. Reconnect YouTube and check the server configuration.');
   }
 
-  const youtubeVideoId = await resumeVideoUpload(renderedBlob, (range, body) =>
-    fetchWithTimeout('/api/youtube/publish/upload', {
-      method: 'POST',
-      headers: {
-        ...headers,
-        'Content-Type': 'application/octet-stream',
-        'X-Video-Mime-Type': safeMime,
-        'X-Upload-Session-Url': session.uploadSessionUrl,
-        'X-Upload-Range': range,
-      },
-      body,
-    }, 100000, 'YouTube upload'),
-    percent => onProgress?.('Uploading to YouTube · ' + percent + '%')
+  const youtubeVideoId = await resumeVideoUpload(
+    renderedBlob,
+    (range, body) =>
+      fetchWithTimeout(
+        '/api/youtube/publish/upload',
+        {
+          method: 'POST',
+          headers: {
+            ...headers,
+            'Content-Type': 'application/octet-stream',
+            'X-Video-Mime-Type': safeMime,
+            'X-Upload-Session-Url': session.uploadSessionUrl,
+            'X-Upload-Range': range,
+          },
+          body,
+        },
+        100000,
+        'YouTube upload',
+        signal
+      ),
+    (percent) => {
+      onProgress?.(`Uploading to YouTube · ${percent}%`);
+      onProgressEvent?.({
+        phase: 'uploading',
+        phasePercent: mapPhasePct(Math.max(8, percent)),
+        stageLabel: sourceLabel
+          ? `Uploading Drive MP4 to YouTube (${percent}%)`
+          : `Uploading 9:16 Short to YouTube (${percent}%)`,
+        detailText: sourceLabel
+          ? `Sending "${sourceLabel}" from Google Drive via 4 MB YouTube chunks.`
+          : 'Sending verified 4 MB resumable chunks directly to YouTube.',
+        bytesUploaded: Math.round((renderedBlob.size * percent) / 100),
+        bytesTotal: renderedBlob.size,
+      });
+    }
   );
   return {
     mode: 'youtube',
@@ -347,8 +421,15 @@ export async function uploadDriveBinaryFileDirect(
   accessToken: string,
   fileName: string,
   blob: Blob,
-  mimeType = 'video/mp4'
+  mimeType = 'video/mp4',
+  options?: {
+    signal?: AbortSignal;
+    onProgress?: (info: { percent: number; loadedBytes: number; totalBytes: number }) => void;
+  }
 ): Promise<DriveFileItem> {
+  if (options?.signal?.aborted) {
+    throw new DOMException('Google Drive upload cancelled.', 'AbortError');
+  }
   const cleanMime = (mimeType || blob.type || 'video/mp4').split(';')[0].trim();
   const boundary = `clippulse_mp4_${Date.now().toString(36)}`;
   const metadataPart =
@@ -362,37 +443,88 @@ export async function uploadDriveBinaryFileDirect(
     type: `multipart/related; boundary=${boundary}`,
   });
 
-  const res = await fetchWithTimeout(
-    'https://www.googleapis.com/upload/drive/v3/files?uploadType=multipart&fields=id,name,mimeType,size,webViewLink,modifiedTime',
-    {
-      method: 'POST',
-      headers: {
-        Authorization: `Bearer ${accessToken}`,
-        'Content-Type': `multipart/related; boundary=${boundary}`,
-      },
-      body: multipartBlob,
-    },
-    90000,
-    'Google Drive MP4 upload'
-  );
-  const rawText = await res.text();
-  let data: DriveFileItem & { error?: { message?: string } } = {} as DriveFileItem & {
-    error?: { message?: string };
-  };
-  try {
-    data = JSON.parse(rawText);
-  } catch {
-    // ignore
-  }
-  if (!res.ok) {
-    throw new Error(data?.error?.message || `Failed to save MP4 to Google Drive (HTTP ${res.status}).`);
-  }
-  return data;
+  return await new Promise<DriveFileItem>((resolve, reject) => {
+    const xhr = new XMLHttpRequest();
+    xhr.open(
+      'POST',
+      'https://www.googleapis.com/upload/drive/v3/files?uploadType=multipart&fields=id,name,mimeType,size,webViewLink,modifiedTime'
+    );
+    xhr.timeout = 95000;
+    xhr.setRequestHeader('Authorization', `Bearer ${accessToken}`);
+    xhr.setRequestHeader('Content-Type', `multipart/related; boundary=${boundary}`);
+
+    const onAbort = () => {
+      try {
+        xhr.abort();
+      } catch {
+        // ignore
+      }
+      reject(new DOMException('Google Drive upload cancelled.', 'AbortError'));
+    };
+    options?.signal?.addEventListener('abort', onAbort, { once: true });
+
+    const cleanup = () => {
+      options?.signal?.removeEventListener('abort', onAbort);
+    };
+
+    xhr.upload.onprogress = (ev) => {
+      const total = ev.lengthComputable && ev.total > 0 ? ev.total : multipartBlob.size;
+      const loaded = Math.min(total, ev.loaded);
+      const pct = total > 0 ? Math.max(1, Math.min(99, Math.round((loaded / total) * 100))) : 50;
+      options?.onProgress?.({
+        percent: pct,
+        loadedBytes: Math.min(blob.size, Math.round((blob.size * pct) / 100)),
+        totalBytes: blob.size,
+      });
+    };
+
+    xhr.onload = () => {
+      cleanup();
+      let data: DriveFileItem & { error?: { message?: string } } = {} as DriveFileItem & {
+        error?: { message?: string };
+      };
+      try {
+        data = JSON.parse(xhr.responseText || '{}');
+      } catch {
+        // ignore
+      }
+      if (xhr.status >= 200 && xhr.status < 300) {
+        options?.onProgress?.({ percent: 100, loadedBytes: blob.size, totalBytes: blob.size });
+        resolve(data);
+      } else if (xhr.status === 401) {
+        reject(new Error('Your Google Drive session expired. Click "Connect Google Drive" again and retry.'));
+      } else {
+        reject(new Error(data?.error?.message || `Failed to save MP4 to Google Drive (HTTP ${xhr.status}).`));
+      }
+    };
+
+    xhr.onerror = () => {
+      cleanup();
+      reject(new Error('Network error while uploading MP4 to Google Drive.'));
+    };
+
+    xhr.ontimeout = () => {
+      cleanup();
+      reject(new Error('Google Drive MP4 upload timed out after 95s. Please retry.'));
+    };
+
+    xhr.onabort = () => {
+      cleanup();
+      reject(new DOMException('Google Drive upload cancelled.', 'AbortError'));
+    };
+
+    options?.onProgress?.({ percent: 2, loadedBytes: 0, totalBytes: blob.size });
+    xhr.send(multipartBlob);
+  });
 }
 
 export async function downloadDriveFileBlobDirect(
   accessToken: string,
-  fileId: string
+  fileId: string,
+  options?: {
+    signal?: AbortSignal;
+    onProgress?: (info: { percent: number; loadedBytes: number; totalBytes: number }) => void;
+  }
 ): Promise<Blob> {
   const res = await fetchWithTimeout(
     `https://www.googleapis.com/drive/v3/files/${encodeURIComponent(fileId)}?alt=media`,
@@ -401,7 +533,8 @@ export async function downloadDriveFileBlobDirect(
       headers: { Authorization: `Bearer ${accessToken}` },
     },
     90000,
-    'Google Drive video download'
+    'Google Drive video download',
+    options?.signal
   );
   if (!res.ok) {
     const rawText = await res.text().catch(() => '');
@@ -411,21 +544,76 @@ export async function downloadDriveFileBlobDirect(
     } catch {
       msg = rawText.slice(0, 200);
     }
+    if (res.status === 401) {
+      throw new Error('Your Google Drive session expired. Reconnect Google Drive and retry.');
+    }
     throw new Error(msg || `Unable to download video from Google Drive (HTTP ${res.status}).`);
   }
-  return await res.blob();
+
+  const totalBytes = Number(res.headers.get('Content-Length') || 0);
+  const contentType = res.headers.get('Content-Type') || 'video/mp4';
+  if (!res.body || typeof res.body.getReader !== 'function') {
+    const blob = await res.blob();
+    options?.onProgress?.({ percent: 100, loadedBytes: blob.size, totalBytes: blob.size });
+    return blob;
+  }
+
+  const reader = res.body.getReader();
+  const chunks: Uint8Array[] = [];
+  let loadedBytes = 0;
+  while (true) {
+    if (options?.signal?.aborted) {
+      void reader.cancel().catch(() => {});
+      throw new DOMException('Google Drive download cancelled.', 'AbortError');
+    }
+    const { done, value } = await reader.read();
+    if (done) break;
+    if (value) {
+      chunks.push(value);
+      loadedBytes += value.byteLength;
+      const pct =
+        totalBytes > 0
+          ? Math.max(5, Math.min(98, Math.round((loadedBytes / totalBytes) * 100)))
+          : 55;
+      options?.onProgress?.({ percent: pct, loadedBytes, totalBytes: totalBytes || loadedBytes });
+    }
+  }
+  const finalBlob = new Blob(chunks as BlobPart[], { type: contentType });
+  options?.onProgress?.({
+    percent: 100,
+    loadedBytes: finalBlob.size,
+    totalBytes: finalBlob.size,
+  });
+  return finalBlob;
 }
 
 export async function transcodeVideoToMp4(
   inputBlob: Blob,
-  onProgress?: (stage: string) => void
+  onProgress?: (stage: string) => void,
+  onProgressEvent?: (ev: RenderProgressEvent) => void,
+  signal?: AbortSignal
 ): Promise<{ blob: Blob; mimeType: string }> {
+  if (signal?.aborted) {
+    throw new DOMException('Render cancelled.', 'AbortError');
+  }
   const baseMime = (inputBlob.type || 'video/webm').split(';')[0].trim().toLowerCase();
   if (baseMime === 'video/mp4') {
+    onProgressEvent?.({
+      phase: 'encoding',
+      phasePercent: 100,
+      stageLabel: 'Finalized H.264 MP4 container',
+      detailText: `${(inputBlob.size / (1024 * 1024)).toFixed(2)} MB ready.`,
+    });
     return { blob: inputBlob, mimeType: 'video/mp4' };
   }
   try {
     onProgress?.('Converting rendered clip to universal H.264 .mp4...');
+    onProgressEvent?.({
+      phase: 'encoding',
+      phasePercent: 30,
+      stageLabel: 'Encoding universal H.264 MP4…',
+      detailText: 'Muxing 9:16 vertical video and ducked audio into .mp4',
+    });
     const res = await fetchWithTimeout(
       '/api/video/transcode-mp4',
       {
@@ -434,20 +622,36 @@ export async function transcodeVideoToMp4(
         body: inputBlob,
       },
       45000,
-      'MP4 conversion'
+      'MP4 conversion',
+      signal
     );
     if (!res.ok) {
       return { blob: inputBlob, mimeType: baseMime || 'video/webm' };
     }
+    onProgressEvent?.({
+      phase: 'encoding',
+      phasePercent: 85,
+      stageLabel: 'Verifying MP4 stream…',
+      detailText: 'Finalizing encoded video file.',
+    });
     const mp4Blob = await res.blob();
     if (!mp4Blob || mp4Blob.size < 200) {
       return { blob: inputBlob, mimeType: baseMime || 'video/webm' };
     }
+    onProgressEvent?.({
+      phase: 'encoding',
+      phasePercent: 100,
+      stageLabel: 'H.264 MP4 ready',
+      detailText: `${(mp4Blob.size / (1024 * 1024)).toFixed(2)} MB encoded cleanly.`,
+    });
     return {
       blob: new Blob([mp4Blob], { type: 'video/mp4' }),
       mimeType: 'video/mp4',
     };
-  } catch {
+  } catch (err) {
+    if (signal?.aborted || (err instanceof DOMException && err.name === 'AbortError')) {
+      throw new DOMException('Render cancelled.', 'AbortError');
+    }
     return { blob: inputBlob, mimeType: baseMime || 'video/webm' };
   }
 }

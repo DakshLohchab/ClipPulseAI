@@ -319,7 +319,7 @@ export const DashboardView: React.FC<DashboardViewProps> = ({
         <form onSubmit={handleSubmit} className="space-y-5">
           {inputMode === 'single' && (
             <label className="block text-xs text-zinc-300 space-y-2">
-              <span>Original video for export · optional for analysis. You can also attach it from Drive in Studio.</span>
+              <span>Source MP4 for 1-click Drive save &amp; YouTube upload · optional for AI analysis (YouTube links cannot download raw video automatically).</span>
               <input type="file" accept="video/mp4,video/webm,video/quicktime" disabled={isProcessing}
                 className="block w-full file:mr-3 file:rounded-lg file:bg-violet-600/20 file:text-violet-200 file:px-3 file:py-2"
                 onChange={e => { setSourceFile(e.target.files?.[0]); setPublishMode('review_queue'); }} />

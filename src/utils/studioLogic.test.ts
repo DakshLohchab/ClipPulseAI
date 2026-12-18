@@ -512,3 +512,27 @@ test('computeCropRect honors focalY and getInterpolatedSpotlightAtTime smoothly 
   assert.equal(duringRight.focalY, 42);
   assert.equal(duringRight.zoom, 1.15);
 });
+
+test('computePreviewSeekTarget maps full videos cleanly and wraps short attached videos from 0s', async () => {
+  const { computePreviewSeekTarget } = await import('./studioLogic');
+
+  const full = computePreviewSeekTarget({
+    videoDuration: 900,
+    clipStartTime: 450,
+    sourceOffsetSec: 12.5,
+  });
+  assert.equal(full.isClippedToFile, false);
+  assert.equal(full.effectiveOffsetSec, 450);
+  assert.equal(full.targetSec, 462.5);
+
+  // If a user attaches a shorter 20s test clip while clipStartTime is 450s, it plays from 0s instead of freezing at 19.9s
+  const shortFile = computePreviewSeekTarget({
+    videoDuration: 20,
+    clipStartTime: 450,
+    sourceOffsetSec: 6.2,
+  });
+  assert.equal(shortFile.isClippedToFile, true);
+  assert.equal(shortFile.effectiveOffsetSec, 0);
+  assert.equal(shortFile.targetSec, 6.2);
+});
+

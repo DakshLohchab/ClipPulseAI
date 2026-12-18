@@ -212,6 +212,8 @@ export interface ApiHealthStatus {
   geminiConfigured: boolean;
   youtubeOAuthConfigured: boolean;
   youtubeDirectOAuthReady?: boolean;
+  colabMcpReady?: boolean;
+  colabWorkersOnline?: number;
   models: {
     clipDiscovery: string;
     videoAndImageAnalysis: string;

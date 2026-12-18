@@ -1290,4 +1290,33 @@ export function loadClipStudioPrefs(clipId: string): ClipStudioPrefs | null {
   }
 }
 
+/**
+ * Resolves the safe seek timestamp inside an attached <video> element for Studio preview.
+ * If the user attached a shorter/pre-trimmed MP4 whose duration is shorter than clipStartTime,
+ * preview maps smoothly from 0s instead of pinning on the last 0.1s frame.
+ */
+export function computePreviewSeekTarget(params: {
+  videoDuration: number;
+  clipStartTime: number;
+  sourceOffsetSec: number;
+}): { targetSec: number; effectiveOffsetSec: number; isClippedToFile: boolean } {
+  const dur = Number.isFinite(params.videoDuration) && params.videoDuration > 0 ? params.videoDuration : 0;
+  const start = Math.max(0, Number(params.clipStartTime) || 0);
+  const offsetInClip = Math.max(0, Number(params.sourceOffsetSec) || 0);
+  if (dur <= 0) {
+    return { targetSec: 0, effectiveOffsetSec: 0, isClippedToFile: false };
+  }
+  const hasFullRange = dur > start + 1;
+  const effectiveOffsetSec = hasFullRange ? start : 0;
+  const rawTarget = effectiveOffsetSec + offsetInClip;
+  const maxSafe = Math.max(0, dur - 0.15);
+  const targetSec = hasFullRange
+    ? Math.max(0, Math.min(maxSafe, rawTarget))
+    : Math.min(maxSafe, rawTarget % Math.max(0.5, dur));
+  return {
+    targetSec: Number(targetSec.toFixed(3)),
+    effectiveOffsetSec,
+    isClippedToFile: !hasFullRange,
+  };
+}
 

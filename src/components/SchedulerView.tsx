@@ -1,5 +1,5 @@
 import { localScheduleInput, SOURCE_REQUIRED } from '../utils/studioLogic';
-import React, { useRef, useState } from 'react';
+import React, { useEffect, useRef, useState } from 'react';
 import {
   Calendar,
   CheckCircle2,
@@ -25,11 +25,22 @@ import type {
 } from '../types/studio';
 import { STUDIO_ASSETS } from '../data/sampleProjects';
 import { downloadDriveFileBlobDirect, listDriveFilesDirect } from '../utils/googleApiClient';
+import {
+  applyRenderProgressEvent,
+  createInitialRenderSnapshot,
+  isSourceMissingErrorMessage,
+  type RenderProgressEvent,
+  type RenderProgressSnapshot,
+  type RenderWorkflowKind,
+} from '../utils/renderProgress';
+import { VideoRenderModal } from './VideoRenderModal';
 
 interface SchedulerViewProps {
   posts: ScheduledPost[];
   clips: GeneratedClip[];
   projects?: VideoProject[];
+  activeClipId?: string | null;
+  onSelectClip?: (clipId: string) => void;
   hasYouTubeToken: boolean;
   driveAccessToken?: string | null;
   driveRefreshNonce?: number;
@@ -46,16 +57,34 @@ interface SchedulerViewProps {
       publishNow: boolean;
       sourceVideoUrl?: string | null;
       hasUploadedVideo?: boolean;
+      autoSaveToDrive?: boolean;
+      signal?: AbortSignal;
       onProgress?: (stage: string) => void;
+      onProgressEvent?: (ev: RenderProgressEvent) => void;
     }
   ) => Promise<unknown>;
-  onPublishQueuedNow: (post: ScheduledPost) => Promise<void>;
+  onPublishQueuedNow: (
+    post: ScheduledPost,
+    options?: {
+      signal?: AbortSignal;
+      onProgress?: (stage: string) => void;
+      onProgressEvent?: (ev: RenderProgressEvent) => void;
+    }
+  ) => Promise<{
+    youtubeVideoId?: string;
+    driveFileUrl?: string;
+    driveFileName?: string;
+    fileSizeBytes?: number;
+    mimeType?: string;
+  } | void>;
   onDeletePost: (postId: string) => Promise<void>;
 }
 
 export const SchedulerView: React.FC<SchedulerViewProps> = ({
   posts,
   clips,
+  activeClipId,
+  onSelectClip,
   hasYouTubeToken,
   driveAccessToken,
   projectSourceVideos,
@@ -68,7 +97,7 @@ export const SchedulerView: React.FC<SchedulerViewProps> = ({
   onDeletePost,
 }) => {
   const [viewMode, setViewMode] = useState<'queue' | 'calendar'>('queue');
-  const [selectedClipId, setSelectedClipId] = useState<string>(clips[0]?.id || '');
+  const [selectedClipId, setSelectedClipId] = useState<string>(activeClipId || clips[0]?.id || '');
   const [privacyStatus, setPrivacyStatus] = useState<PrivacyStatus>('public');
   const [scheduledFor, setScheduledFor] = useState(() => {
     const d = new Date(Date.now() + 3 * 60 * 60 * 1000);
@@ -83,7 +112,90 @@ export const SchedulerView: React.FC<SchedulerViewProps> = ({
   const [driveFiles, setDriveFiles] = useState<DriveFileItem[]>([]);
   const [isLoadingDrive, setIsLoadingDrive] = useState(false);
   const [busyDriveId, setBusyDriveId] = useState<string | null>(null);
+  const [renderModalSnapshot, setRenderModalSnapshot] = useState<RenderProgressSnapshot | null>(null);
+  const renderAbortRef = useRef<AbortController | null>(null);
   const fileInputRef = useRef<HTMLInputElement | null>(null);
+  const lastPublishModeRef = useRef<boolean>(true);
+
+  useEffect(() => {
+    if (activeClipId && clips.some((c) => c.id === activeClipId)) {
+      setSelectedClipId(activeClipId);
+    }
+  }, [activeClipId, clips]);
+
+  const startRenderModal = (
+    clipTitle: string,
+    workflow: RenderWorkflowKind = driveAccessToken ? 'auto-drive-youtube' : 'youtube-publish'
+  ) => {
+    renderAbortRef.current?.abort();
+    const ctrl = new AbortController();
+    renderAbortRef.current = ctrl;
+    setRenderModalSnapshot(createInitialRenderSnapshot(workflow, clipTitle));
+    return ctrl;
+  };
+
+  const pushRenderEvent = (ev: RenderProgressEvent) => {
+    setRenderModalSnapshot((prev) => (prev ? applyRenderProgressEvent(prev, ev) : prev));
+  };
+
+  const completeRenderModal = (
+    stageLabel: string,
+    extras?: {
+      youtubeVideoId?: string;
+      driveFileUrl?: string;
+      driveFileName?: string;
+      fileSizeBytes?: number;
+      mimeType?: string;
+    }
+  ) => {
+    setRenderModalSnapshot((prev) =>
+      prev
+        ? {
+            ...applyRenderProgressEvent(prev, {
+              phase: 'completed',
+              phasePercent: 100,
+              stageLabel,
+              detailText: extras?.driveFileName
+                ? `Saved "${extras.driveFileName}" on Drive & uploaded to YouTube (${extras.youtubeVideoId || 'done'})`
+                : extras?.youtubeVideoId
+                  ? `YouTube Video ID: ${extras.youtubeVideoId}`
+                  : 'Upload finished.',
+            }),
+            youtubeVideoId: extras?.youtubeVideoId ?? prev.youtubeVideoId,
+            driveFileUrl: extras?.driveFileUrl ?? prev.driveFileUrl,
+            driveFileName: extras?.driveFileName ?? prev.driveFileName,
+            fileSizeBytes: extras?.fileSizeBytes ?? prev.fileSizeBytes,
+            mimeType: extras?.mimeType ?? prev.mimeType,
+          }
+        : null
+    );
+  };
+
+  const failRenderModal = (message: string) => {
+    setRenderModalSnapshot((prev) =>
+      prev
+        ? {
+            ...prev,
+            failedPhase:
+              prev.phase !== 'error' && prev.phase !== 'completed' ? prev.phase : prev.failedPhase,
+            phase: 'error',
+            stageLabel: 'Render stopped',
+            errorMessage: message,
+            detailText: message,
+            requiresSourceVideo: isSourceMissingErrorMessage(message),
+            etaSeconds: null,
+          }
+        : null
+    );
+  };
+
+  const handleCancelRender = () => {
+    renderAbortRef.current?.abort();
+    setRenderModalSnapshot(null);
+    setSubmitProgress(null);
+    setIsSubmitting(false);
+    setPublishingPostId(null);
+  };
 
   const isSandboxMode = !hasYouTubeToken;
   const selectedClip = clips.find((c) => c.id === selectedClipId) || clips[0] || null;
@@ -132,27 +244,63 @@ export const SchedulerView: React.FC<SchedulerViewProps> = ({
     }
   };
 
-  const handleQuickQueueSubmit = async (publishNow: boolean) => {
+  const handleQuickQueueSubmit = async (publishNow: boolean, overrideSourceUrl?: string) => {
     const clip = selectedClip;
     if (!clip) return;
-    if (hasYouTubeToken && !attachedSource) { setSubmitError(SOURCE_REQUIRED); return; }
+    lastPublishModeRef.current = publishNow;
+    const src = overrideSourceUrl || projectSourceVideos?.[clip.projectId]?.url || null;
+    if (hasYouTubeToken && !src) { setSubmitError(SOURCE_REQUIRED); return; }
+    const ctrl = hasYouTubeToken ? startRenderModal(clip.title) : null;
     setIsSubmitting(true);
     setSubmitError(null);
-    setSubmitProgress(hasYouTubeToken ? 'Step 1/3 · Preparing real 9:16 MP4 for YouTube...' : 'Saving to Sandbox Preview...');
+    setSubmitProgress(
+      hasYouTubeToken
+        ? driveAccessToken
+          ? 'Step 1/4 · Rendering 9:16 MP4 → Drive → YouTube...'
+          : 'Step 1/3 · Preparing real 9:16 MP4 for YouTube...'
+        : 'Saving to Sandbox Preview...'
+    );
     try {
-      const src = projectSourceVideos?.[clip.projectId]?.url || null;
-      await onPublishOrSchedule(clip, {
+      const res = (await onPublishOrSchedule(clip, {
         privacyStatus,
         scheduledFor: publishNow ? undefined : new Date(scheduledFor).toISOString(),
         publishNow,
         sourceVideoUrl: src,
         hasUploadedVideo: Boolean(src),
+        autoSaveToDrive: Boolean(driveAccessToken),
+        signal: ctrl?.signal,
         onProgress: (stage) => setSubmitProgress(stage),
-      });
+        onProgressEvent: hasYouTubeToken ? pushRenderEvent : undefined,
+      })) as {
+        mode?: string;
+        youtubeVideoId?: string;
+        status?: string;
+        driveFileUrl?: string;
+        driveFileName?: string;
+        fileSizeBytes?: number;
+        mimeType?: string;
+      } | undefined;
+      if (hasYouTubeToken) {
+        completeRenderModal(
+          res?.status === 'scheduled'
+            ? 'Scheduled on YouTube'
+            : res?.driveFileName
+              ? 'Saved to Drive & Uploaded to YouTube'
+              : 'Uploaded to YouTube',
+          {
+            youtubeVideoId: res?.mode === 'youtube' ? res.youtubeVideoId : undefined,
+            driveFileUrl: res?.driveFileUrl,
+            driveFileName: res?.driveFileName,
+            fileSizeBytes: res?.fileSizeBytes,
+            mimeType: res?.mimeType,
+          }
+        );
+      }
     } catch (err) {
-      setSubmitError(
-        err instanceof Error ? err.message : 'Unable to complete YouTube publish request.'
-      );
+      if (err instanceof DOMException && err.name === 'AbortError') return;
+      const msg = err instanceof Error ? err.message : 'Unable to complete YouTube publish request.';
+      if (hasYouTubeToken) failRenderModal(msg);
+      setSubmitError(msg);
     } finally {
       setSubmitProgress(null);
       setIsSubmitting(false);
@@ -264,7 +412,10 @@ export const SchedulerView: React.FC<SchedulerViewProps> = ({
             <select
               id="queue-clip-select"
               value={selectedClipId}
-              onChange={(e) => setSelectedClipId(e.target.value)}
+              onChange={(e) => {
+                setSelectedClipId(e.target.value);
+                onSelectClip?.(e.target.value);
+              }}
               className="w-full h-10 px-3 rounded-lg bg-zinc-950 border border-zinc-800 text-xs text-zinc-100 focus:outline-none focus:border-violet-500"
             >
               {clips.map((clip) => (
@@ -560,17 +711,33 @@ export const SchedulerView: React.FC<SchedulerViewProps> = ({
                             fileInputRef.current?.parentElement?.scrollIntoView({ block: 'center' });
                             return;
                           }
+                          const ctrl = hasYouTubeToken ? startRenderModal(post.title) : null;
                           setPublishingPostId(post.id);
                           setSubmitError(null);
                           try {
-                            await onPublishQueuedNow(post);
+                            const pubRes = await onPublishQueuedNow(post, {
+                              signal: ctrl?.signal,
+                              onProgress: (stage) => setSubmitProgress(stage),
+                              onProgressEvent: hasYouTubeToken ? pushRenderEvent : undefined,
+                            });
+                            if (hasYouTubeToken) {
+                              completeRenderModal(
+                                pubRes && typeof pubRes === 'object' && pubRes.driveFileName
+                                  ? 'Saved to Drive & Uploaded to YouTube'
+                                  : 'Uploaded to YouTube',
+                                pubRes && typeof pubRes === 'object' ? pubRes : undefined
+                              );
+                            }
                           } catch (err) {
-                            setSubmitError(
+                            if (err instanceof DOMException && err.name === 'AbortError') return;
+                            const msg =
                               err instanceof Error
                                 ? err.message
-                                : 'Unable to upload queued Short to YouTube.'
-                            );
+                                : 'Unable to upload queued Short to YouTube.';
+                            if (hasYouTubeToken) failRenderModal(msg);
+                            setSubmitError(msg);
                           } finally {
+                            setSubmitProgress(null);
                             setPublishingPostId(null);
                           }
                         }}
@@ -647,6 +814,23 @@ export const SchedulerView: React.FC<SchedulerViewProps> = ({
           ))}
         </div>
       )}
+
+      <VideoRenderModal
+        snapshot={renderModalSnapshot}
+        onCancel={handleCancelRender}
+        onClose={() => setRenderModalSnapshot(null)}
+        onAttachSourceFile={(file) => {
+          if (!selectedClip) return;
+          const url = URL.createObjectURL(file);
+          onAttachProjectSourceVideo?.(selectedClip.projectId, url, file.name);
+          setSubmitError(null);
+          void handleQuickQueueSubmit(lastPublishModeRef.current, url);
+        }}
+        onPickDriveSource={() => {
+          setRenderModalSnapshot(null);
+          void handleOpenDrivePicker();
+        }}
+      />
     </div>
   );
 };

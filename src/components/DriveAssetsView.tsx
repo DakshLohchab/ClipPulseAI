@@ -16,32 +16,83 @@ import {
   Video,
 } from 'lucide-react';
 import type { DriveFileItem, GeneratedClip, PrivacyStatus, VideoProject } from '../types/studio';
-import { generateEditScript } from '../utils/studioLogic';
-import { listDriveFilesDirect } from '../utils/googleApiClient';
+import { generateEditScript, SOURCE_REQUIRED } from '../utils/studioLogic';
+import { downloadDriveFileBlobDirect, listDriveFilesDirect } from '../utils/googleApiClient';
 import { renderVerticalShortVideo } from '../utils/videoRenderer';
+import {
+  applyRenderProgressEvent,
+  createInitialRenderSnapshot,
+  isSourceMissingErrorMessage,
+  type RenderProgressEvent,
+  type RenderProgressSnapshot,
+  type RenderWorkflowKind,
+} from '../utils/renderProgress';
+import { VideoRenderModal } from './VideoRenderModal';
 
 interface DriveAssetsViewProps {
   driveAccessToken: string | null;
   hasYouTubeToken: boolean;
   clips: GeneratedClip[];
   projects: VideoProject[];
-  projectSourceVideos?: Record<string, { url: string; fileName: string }>;
-  onAttachProjectSourceVideo?: (projectId: string, url: string, fileName: string) => void;
+  activeClipId?: string | null;
+  onSelectClip?: (clipId: string) => void;
+  projectSourceVideos?: Record<string, { url: string; fileName: string; driveFileId?: string }>;
+  onAttachProjectSourceVideo?: (
+    projectId: string,
+    url: string,
+    fileName: string,
+    driveFileId?: string
+  ) => void;
   onConnectDrive: () => Promise<void>;
   onConnectYouTube: () => Promise<void>;
   onRequestSaveToDrive: (fileName: string, content: string, mimeType: string) => Promise<void>;
   onRequestSaveVideoToDrive: (fileName: string, blob: Blob, mimeType?: string) => Promise<void>;
-  onLoadVideoToStudio: (file: DriveFileItem, clip?: GeneratedClip) => Promise<void>;
-  onUploadDriveVideoToYouTube: (
-    file: DriveFileItem,
-    clip?: GeneratedClip,
-    privacyStatus?: PrivacyStatus
+  onPublishClipThroughDrive?: (
+    clip: GeneratedClip,
+    options: {
+      privacyStatus: PrivacyStatus;
+      publishNow: boolean;
+      sourceVideoUrl?: string | null;
+      hasUploadedVideo?: boolean;
+      autoSaveToDrive?: boolean;
+      stayInStudio?: boolean;
+      signal?: AbortSignal;
+      onProgress?: (stage: string) => void;
+      onProgressEvent?: (ev: RenderProgressEvent) => void;
+    }
   ) => Promise<{
     mode: 'youtube' | 'sandbox';
     uploadedToYouTube: boolean;
     status: 'published' | 'scheduled';
     youtubeVideoId: string;
     requestLog: string;
+    driveFileId?: string;
+    driveFileUrl?: string;
+    driveFileName?: string;
+    fileSizeBytes?: number;
+    mimeType?: string;
+  } | void>;
+  onLoadVideoToStudio: (file: DriveFileItem, clip?: GeneratedClip) => Promise<void>;
+  onUploadDriveVideoToYouTube: (
+    file: DriveFileItem,
+    clip?: GeneratedClip,
+    privacyStatus?: PrivacyStatus,
+    options?: {
+      signal?: AbortSignal;
+      onProgress?: (stage: string) => void;
+      onProgressEvent?: (ev: RenderProgressEvent) => void;
+    }
+  ) => Promise<{
+    mode: 'youtube' | 'sandbox';
+    uploadedToYouTube: boolean;
+    status: 'published' | 'scheduled';
+    youtubeVideoId: string;
+    requestLog: string;
+    driveFileId?: string;
+    driveFileUrl?: string;
+    driveFileName?: string;
+    fileSizeBytes?: number;
+    mimeType?: string;
   } | void>;
   onRequestDeleteFromDrive: (file: DriveFileItem) => Promise<void>;
   driveRefreshNonce: number;
@@ -70,22 +121,28 @@ export const DriveAssetsView: React.FC<DriveAssetsViewProps> = ({
   hasYouTubeToken,
   clips,
   projects,
+  activeClipId,
+  onSelectClip,
   projectSourceVideos,
   onAttachProjectSourceVideo,
   onConnectDrive,
   onConnectYouTube,
   onRequestSaveToDrive,
   onRequestSaveVideoToDrive,
+  onPublishClipThroughDrive,
   onLoadVideoToStudio,
   onUploadDriveVideoToYouTube,
   onRequestDeleteFromDrive,
   driveRefreshNonce,
 }) => {
   const driveLocalFileRef = React.useRef<HTMLInputElement | null>(null);
+  const fileListSectionRef = React.useRef<HTMLDivElement | null>(null);
+  const lastDriveActionRef = React.useRef<'save-drive' | 'auto-drive-youtube' | null>(null);
   const [files, setFiles] = useState<DriveFileItem[]>([]);
   const [isLoading, setIsLoading] = useState(false);
   const [error, setError] = useState<string | null>(null);
-  const [selectedClipId, setSelectedClipId] = useState<string>(clips[0]?.id || '');
+  const [sourceGateMessage, setSourceGateMessage] = useState<string | null>(null);
+  const [selectedClipId, setSelectedClipId] = useState<string>(activeClipId || clips[0]?.id || '');
   const [uploadPrivacy, setUploadPrivacy] = useState<PrivacyStatus>('public');
   const [isRenderingMp4, setIsRenderingMp4] = useState(false);
   const [renderStage, setRenderStage] = useState<string | null>(null);
@@ -94,6 +151,80 @@ export const DriveAssetsView: React.FC<DriveAssetsViewProps> = ({
     fileName: string;
     videoId: string;
   } | null>(null);
+  const [renderModalSnapshot, setRenderModalSnapshot] = useState<RenderProgressSnapshot | null>(null);
+  const renderAbortRef = React.useRef<AbortController | null>(null);
+
+  useEffect(() => {
+    if (activeClipId && clips.some((c) => c.id === activeClipId)) {
+      setSelectedClipId(activeClipId);
+    }
+  }, [activeClipId, clips]);
+
+  const startRenderModal = (workflow: RenderWorkflowKind, clipTitle: string) => {
+    renderAbortRef.current?.abort();
+    const ctrl = new AbortController();
+    renderAbortRef.current = ctrl;
+    setRenderModalSnapshot(createInitialRenderSnapshot(workflow, clipTitle));
+    return ctrl;
+  };
+
+  const pushRenderEvent = (ev: RenderProgressEvent) => {
+    setRenderModalSnapshot((prev) => (prev ? applyRenderProgressEvent(prev, ev) : prev));
+  };
+
+  const completeRenderModal = (extras: {
+    stageLabel: string;
+    detailText?: string;
+    youtubeVideoId?: string;
+    driveFileUrl?: string;
+    driveFileName?: string;
+    fileSizeBytes?: number;
+    mimeType?: string;
+  }) => {
+    setRenderModalSnapshot((prev) =>
+      prev
+        ? {
+            ...applyRenderProgressEvent(prev, {
+              phase: 'completed',
+              phasePercent: 100,
+              stageLabel: extras.stageLabel,
+              detailText: extras.detailText || 'Your 9:16 vertical Short is ready.',
+            }),
+            youtubeVideoId: extras.youtubeVideoId ?? prev.youtubeVideoId,
+            driveFileUrl: extras.driveFileUrl ?? prev.driveFileUrl,
+            driveFileName: extras.driveFileName ?? prev.driveFileName,
+            fileSizeBytes: extras.fileSizeBytes ?? prev.fileSizeBytes,
+            mimeType: extras.mimeType ?? prev.mimeType,
+          }
+        : null
+    );
+  };
+
+  const failRenderModal = (message: string) => {
+    setRenderModalSnapshot((prev) =>
+      prev
+        ? {
+            ...prev,
+            failedPhase:
+              prev.phase !== 'error' && prev.phase !== 'completed' ? prev.phase : prev.failedPhase,
+            phase: 'error',
+            stageLabel: 'Render stopped',
+            errorMessage: message,
+            detailText: message,
+            requiresSourceVideo: isSourceMissingErrorMessage(message),
+            etaSeconds: null,
+          }
+        : null
+    );
+  };
+
+  const handleCancelRender = () => {
+    renderAbortRef.current?.abort();
+    setRenderModalSnapshot(null);
+    setRenderStage(null);
+    setIsRenderingMp4(false);
+    setActiveFileActionId(null);
+  };
 
   const fetchFiles = async () => {
     if (!driveAccessToken) return;
@@ -130,27 +261,59 @@ export const DriveAssetsView: React.FC<DriveAssetsViewProps> = ({
 
   const attachedDriveSource = selectedClip ? projectSourceVideos?.[selectedClip.projectId] : undefined;
 
+  useEffect(() => {
+    if (attachedDriveSource) {
+      setSourceGateMessage(null);
+    }
+  }, [attachedDriveSource, selectedClipId]);
+
   const handleAttachLocalMp4Here = (e: React.ChangeEvent<HTMLInputElement>) => {
     const file = e.target.files?.[0];
+    e.target.value = '';
     if (!file || !selectedClip) return;
     const url = URL.createObjectURL(file);
     onAttachProjectSourceVideo?.(selectedClip.projectId, url, file.name);
     setError(null);
+    setSourceGateMessage(null);
+    if (lastDriveActionRef.current === 'auto-drive-youtube') {
+      lastDriveActionRef.current = null;
+      void handleRenderSaveAndUploadToYouTube(url);
+    } else if (lastDriveActionRef.current === 'save-drive') {
+      lastDriveActionRef.current = null;
+      void handleSaveSelectedMp4ToDrive(url);
+    }
   };
 
-  const handleSaveSelectedMp4ToDrive = async () => {
+  const handleSaveSelectedMp4ToDrive = async (
+    overrideSourceUrl?: string,
+    overrideDriveMeta?: { fileId: string; fileName: string }
+  ) => {
     if (!selectedClip) return;
+    lastDriveActionRef.current = 'save-drive';
+    const srcUrl = overrideSourceUrl || projectSourceVideos?.[selectedClip.projectId]?.url || null;
+    if (!srcUrl) {
+      setSourceGateMessage(SOURCE_REQUIRED);
+      setError(null);
+      return;
+    }
+
+    const ctrl = startRenderModal('save-drive', selectedClip.title);
     setIsRenderingMp4(true);
     setError(null);
+    setSourceGateMessage(null);
     setRenderStage('Rendering real 9:16 Short + ducked music to .mp4...');
     try {
-      const srcUrl = projectSourceVideos?.[selectedClip.projectId]?.url || null;
+      const attachedEntry = projectSourceVideos?.[selectedClip.projectId];
       const rendered = await renderVerticalShortVideo({
         clip: selectedClip,
         project: selectedProject,
         sourceVideoUrl: srcUrl,
-        hasUploadedVideo: Boolean(srcUrl),
+        driveSourceFileId: overrideDriveMeta?.fileId ?? attachedEntry?.driveFileId,
+        driveSourceFileName: overrideDriveMeta?.fileName ?? attachedEntry?.fileName,
+        hasUploadedVideo: true,
+        signal: ctrl.signal,
         onProgress: (stage) => setRenderStage(stage),
+        onProgressEvent: pushRenderEvent,
       });
       const ext = rendered.mimeType === 'video/mp4' ? 'mp4' : 'webm';
       const safeSlug = selectedClip.title
@@ -158,13 +321,88 @@ export const DriveAssetsView: React.FC<DriveAssetsViewProps> = ({
         .replace(/[^a-z0-9]+/gi, '_')
         .replace(/^_|_$/g, '')
         .slice(0, 36);
+      pushRenderEvent({
+        phase: 'saving-drive',
+        phasePercent: 25,
+        stageLabel: 'Ready to save MP4 to Google Drive',
+        detailText: 'Confirm in dialog to save to your Drive.',
+        bytesUploaded: 0,
+        bytesTotal: rendered.blob.size,
+      });
+      setRenderModalSnapshot(null);
       await onRequestSaveVideoToDrive(
         `ClipPulse_${safeSlug || selectedClip.id}.${ext}`,
         rendered.blob,
         rendered.mimeType
       );
     } catch (err) {
-      setError(err instanceof Error ? err.message : 'Failed to render & save MP4 to Google Drive.');
+      if (err instanceof DOMException && err.name === 'AbortError') return;
+      const msg = err instanceof Error ? err.message : 'Failed to render & save MP4 to Google Drive.';
+      failRenderModal(msg);
+      setError(msg);
+    } finally {
+      setRenderStage(null);
+      setIsRenderingMp4(false);
+    }
+  };
+
+  const handleRenderSaveAndUploadToYouTube = async (overrideSourceUrl?: string) => {
+    if (!selectedClip || !onPublishClipThroughDrive) return;
+    if (!hasYouTubeToken) {
+      setError('Connect your YouTube channel first to upload automated Drive MP4s to YouTube.');
+      return;
+    }
+    lastDriveActionRef.current = 'auto-drive-youtube';
+    const srcUrl = overrideSourceUrl || projectSourceVideos?.[selectedClip.projectId]?.url || null;
+    if (!srcUrl) {
+      setSourceGateMessage(SOURCE_REQUIRED);
+      setError(null);
+      return;
+    }
+
+    const ctrl = startRenderModal('auto-drive-youtube', selectedClip.title);
+    setIsRenderingMp4(true);
+    setError(null);
+    setSourceGateMessage(null);
+    setUploadedResult(null);
+    setRenderStage('Rendering 9:16 MP4 → Saving to Drive → Uploading to YouTube...');
+    try {
+      const res = await onPublishClipThroughDrive(selectedClip, {
+        privacyStatus: uploadPrivacy,
+        publishNow: true,
+        sourceVideoUrl: srcUrl,
+        hasUploadedVideo: true,
+        autoSaveToDrive: true,
+        stayInStudio: true,
+        signal: ctrl.signal,
+        onProgress: (stage) => setRenderStage(stage),
+        onProgressEvent: pushRenderEvent,
+      });
+      if (res && res.uploadedToYouTube) {
+        setUploadedResult({
+          fileName: res.driveFileName || selectedClip.title,
+          videoId: res.youtubeVideoId,
+        });
+        completeRenderModal({
+          stageLabel: 'Saved to Drive & Uploaded to YouTube',
+          detailText: res.driveFileName
+            ? `Archived "${res.driveFileName}" on Drive & published to YouTube (${res.youtubeVideoId})`
+            : `YouTube Video ID: ${res.youtubeVideoId}`,
+          youtubeVideoId: res.mode === 'youtube' ? res.youtubeVideoId : undefined,
+          driveFileUrl: res.driveFileUrl,
+          driveFileName: res.driveFileName,
+          fileSizeBytes: res.fileSizeBytes,
+          mimeType: res.mimeType,
+        });
+      }
+    } catch (err) {
+      if (err instanceof DOMException && err.name === 'AbortError') return;
+      const msg =
+        err instanceof Error
+          ? err.message
+          : 'Failed to render, save to Drive & upload to YouTube.';
+      failRenderModal(msg);
+      setError(msg);
     } finally {
       setRenderStage(null);
       setIsRenderingMp4(false);
@@ -172,17 +410,43 @@ export const DriveAssetsView: React.FC<DriveAssetsViewProps> = ({
   };
 
   const handleUploadFileToYouTube = async (file: DriveFileItem) => {
+    const ctrl = startRenderModal('youtube-publish', selectedClip?.title || file.name);
+    pushRenderEvent({
+      phase: 'preparing',
+      phasePercent: 30,
+      stageLabel: `Preparing "${file.name}" from Google Drive…`,
+      detailText: 'Fetching rendered MP4 for direct YouTube resumable upload.',
+    });
     setActiveFileActionId(file.id);
     setError(null);
     setUploadedResult(null);
     try {
-      const res = await onUploadDriveVideoToYouTube(file, selectedClip, uploadPrivacy);
+      const res = await onUploadDriveVideoToYouTube(file, selectedClip, uploadPrivacy, {
+        signal: ctrl.signal,
+        onProgress: (stage) => setRenderStage(stage),
+        onProgressEvent: pushRenderEvent,
+      });
       if (res && res.uploadedToYouTube) {
         setUploadedResult({ fileName: file.name, videoId: res.youtubeVideoId });
+        completeRenderModal({
+          stageLabel: 'Uploaded Drive MP4 to YouTube',
+          detailText: `Video ID: ${res.youtubeVideoId}`,
+          youtubeVideoId: res.youtubeVideoId,
+          driveFileUrl: res.driveFileUrl || file.webViewLink,
+          driveFileName: res.driveFileName || file.name,
+          fileSizeBytes: res.fileSizeBytes,
+          mimeType: res.mimeType,
+        });
+      } else {
+        setRenderModalSnapshot(null);
       }
     } catch (err) {
-      setError(err instanceof Error ? err.message : 'Failed to upload Drive MP4 to YouTube.');
+      if (err instanceof DOMException && err.name === 'AbortError') return;
+      const msg = err instanceof Error ? err.message : 'Failed to upload Drive MP4 to YouTube.';
+      failRenderModal(msg);
+      setError(msg);
     } finally {
+      setRenderStage(null);
       setActiveFileActionId(null);
     }
   };
@@ -303,7 +567,10 @@ export const DriveAssetsView: React.FC<DriveAssetsViewProps> = ({
                 <select
                   id="drive-export-clip"
                   value={selectedClipId}
-                  onChange={(e) => setSelectedClipId(e.target.value)}
+                  onChange={(e) => {
+                    setSelectedClipId(e.target.value);
+                    onSelectClip?.(e.target.value);
+                  }}
                   className="w-full h-10 px-3 rounded-lg bg-zinc-950 border border-zinc-800 text-xs text-zinc-100 focus:outline-none focus:border-violet-500"
                 >
                   {clips.map((c) => (
@@ -351,6 +618,17 @@ export const DriveAssetsView: React.FC<DriveAssetsViewProps> = ({
                   )}
                   <span>{isRenderingMp4 ? 'Rendering MP4...' : 'Save MP4 to Drive'}</span>
                 </button>
+                {onPublishClipThroughDrive && hasYouTubeToken && (
+                  <button
+                    type="button"
+                    disabled={clips.length === 0 || isRenderingMp4}
+                    onClick={() => void handleRenderSaveAndUploadToYouTube()}
+                    className="h-10 px-3.5 rounded-lg bg-emerald-600 hover:bg-emerald-500 text-white text-xs font-semibold inline-flex items-center justify-center gap-1.5 whitespace-nowrap cursor-pointer disabled:opacity-50"
+                  >
+                    <CloudUpload className="w-3.5 h-3.5" />
+                    <span>Drive → YouTube</span>
+                  </button>
+                )}
                 <button
                   type="button"
                   disabled={!selectedClip}
@@ -372,10 +650,101 @@ export const DriveAssetsView: React.FC<DriveAssetsViewProps> = ({
               </div>
             </div>
 
+            {!attachedDriveSource && (
+              <div
+                role={sourceGateMessage ? 'alert' : 'region'}
+                data-testid="drive-source-gate"
+                className={`flex flex-wrap items-center justify-between gap-3 p-3.5 rounded-lg border text-xs ${
+                  sourceGateMessage
+                    ? 'bg-amber-950/40 border-amber-700/60 text-amber-100'
+                    : 'bg-zinc-950/70 border-zinc-800 text-zinc-300'
+                }`}
+              >
+                <div className="flex items-start gap-2 min-w-0">
+                  <AlertCircle
+                    className={`w-4 h-4 shrink-0 mt-0.5 ${
+                      sourceGateMessage ? 'text-amber-400' : 'text-violet-400'
+                    }`}
+                  />
+                  <div className="space-y-0.5">
+                    <p className="font-semibold text-white">
+                      {sourceGateMessage
+                        ? 'Attach source MP4 to automate render, Drive save & YouTube upload'
+                        : 'Select source footage for this clip (1-click Drive → YouTube)'}
+                    </p>
+                    <p className={sourceGateMessage ? 'text-amber-200/90' : 'text-zinc-400'}>
+                      YouTube links provide AI clip timestamps & preview only (YouTube blocks downloading MP4s from links). Attach the source MP4 once below, or click <strong>Upload whole file</strong> on an already-rendered MP4 in Drive.
+                    </p>
+                  </div>
+                </div>
+                <div className="flex flex-wrap items-center gap-2 shrink-0">
+                  <button
+                    type="button"
+                    onClick={() => driveLocalFileRef.current?.click()}
+                    className="h-8 px-3 rounded-lg bg-violet-600 hover:bg-violet-500 text-white text-xs font-semibold inline-flex items-center gap-1.5 cursor-pointer"
+                  >
+                    <Upload className="w-3.5 h-3.5" />
+                    <span>Load Local MP4</span>
+                  </button>
+                  {files.some(isDriveVideoFile) && (
+                    <select
+                      aria-label="Pick Drive video as source"
+                      defaultValue=""
+                      onChange={async (e) => {
+                        const fileId = e.target.value;
+                        e.target.value = '';
+                        const targetFile = files.find((f) => f.id === fileId);
+                        if (!targetFile || !selectedClip || !driveAccessToken) return;
+                        setActiveFileActionId(targetFile.id);
+                        setError(null);
+                        try {
+                          const blob = await downloadDriveFileBlobDirect(driveAccessToken, targetFile.id);
+                          const objectUrl = URL.createObjectURL(blob);
+                          onAttachProjectSourceVideo?.(
+                            selectedClip.projectId,
+                            objectUrl,
+                            targetFile.name,
+                            targetFile.id
+                          );
+                          setSourceGateMessage(null);
+                          if (lastDriveActionRef.current === 'auto-drive-youtube') {
+                            lastDriveActionRef.current = null;
+                            void handleRenderSaveAndUploadToYouTube(objectUrl);
+                          } else if (lastDriveActionRef.current === 'save-drive') {
+                            lastDriveActionRef.current = null;
+                            void handleSaveSelectedMp4ToDrive(objectUrl, {
+                              fileId: targetFile.id,
+                              fileName: targetFile.name,
+                            });
+                          }
+                        } catch (err) {
+                          setError(
+                            err instanceof Error ? err.message : 'Failed to load MP4 from Google Drive.'
+                          );
+                        } finally {
+                          setActiveFileActionId(null);
+                        }
+                      }}
+                      className="h-8 px-2.5 rounded-lg bg-emerald-700 hover:bg-emerald-600 text-white text-xs font-semibold cursor-pointer"
+                    >
+                      <option value="" disabled>
+                        Attach from Drive ({files.filter(isDriveVideoFile).length})
+                      </option>
+                      {files.filter(isDriveVideoFile).map((vf) => (
+                        <option key={vf.id} value={vf.id} className="bg-zinc-900 text-zinc-100">
+                          {vf.name}
+                        </option>
+                      ))}
+                    </select>
+                  )}
+                </div>
+              </div>
+            )}
+
             {attachedDriveSource && (
               <div className="flex items-center gap-2 text-xs text-emerald-200 bg-emerald-950/30 border border-emerald-800/50 rounded-lg px-3 py-2">
                 <Video className="w-3.5 h-3.5 text-emerald-400 shrink-0" />
-                <span>Source MP4 attached: {attachedDriveSource.fileName} (ready for real 9:16 Drive render)</span>
+                <span>Source MP4 attached: {attachedDriveSource.fileName} (ready for 1-click Save to Drive → YouTube)</span>
               </div>
             )}
 
@@ -402,7 +771,7 @@ export const DriveAssetsView: React.FC<DriveAssetsViewProps> = ({
           </div>
 
           {/* Drive File List */}
-          <div className="bg-zinc-900/75 border border-zinc-800 rounded-xl overflow-hidden">
+          <div ref={fileListSectionRef} className="bg-zinc-900/75 border border-zinc-800 rounded-xl overflow-hidden">
             <div className="px-5 py-3.5 border-b border-zinc-800 flex items-center justify-between">
               <h3 className="text-sm font-bold text-white">Your Google Drive Videos & Scripts</h3>
               <span className="text-xs font-mono text-zinc-400 tabular-nums">
@@ -522,6 +891,28 @@ export const DriveAssetsView: React.FC<DriveAssetsViewProps> = ({
           </div>
         </>
       )}
+
+      <VideoRenderModal
+        snapshot={renderModalSnapshot}
+        onCancel={handleCancelRender}
+        onClose={() => setRenderModalSnapshot(null)}
+        onAttachSourceFile={(file) => {
+          if (!selectedClip) return;
+          const url = URL.createObjectURL(file);
+          onAttachProjectSourceVideo?.(selectedClip.projectId, url, file.name);
+          setError(null);
+          setSourceGateMessage(null);
+          if (lastDriveActionRef.current === 'auto-drive-youtube') {
+            void handleRenderSaveAndUploadToYouTube(url);
+          } else {
+            void handleSaveSelectedMp4ToDrive(url);
+          }
+        }}
+        onPickDriveSource={() => {
+          setRenderModalSnapshot(null);
+          fileListSectionRef.current?.scrollIntoView({ behavior: 'smooth', block: 'start' });
+        }}
+      />
     </div>
   );
 };

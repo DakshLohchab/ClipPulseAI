@@ -13,6 +13,8 @@ import {
 } from './studioLogic';
 import { renderMusicTrackBuffer } from './musicEngine';
 import { transcodeVideoToMp4 } from './googleApiClient';
+import type { RenderProgressEvent } from './renderProgress';
+import { tryRenderClipViaColabGpu } from './colabClient';
 
 export interface RenderedShortVideo {
   blob: Blob;
@@ -183,13 +185,56 @@ export async function renderVerticalShortVideo(params: {
   project?: VideoProject | null;
   uploadedVideoEl?: HTMLVideoElement | null;
   sourceVideoUrl?: string | null;
+  driveSourceFileId?: string;
+  driveSourceFileName?: string;
   hasUploadedVideo?: boolean;
   videoStartsAtClipStart?: boolean;
   maxDurationSec?: number;
   skipMp4Transcode?: boolean;
+  signal?: AbortSignal;
   onProgress?: (stage: string) => void;
+  onProgressEvent?: (ev: RenderProgressEvent) => void;
 }): Promise<RenderedShortVideo> {
-  const { clip, project, uploadedVideoEl, onProgress } = params;
+  const { clip, project, uploadedVideoEl, signal, onProgress, onProgressEvent } = params;
+  const throwIfAborted = () => {
+    if (signal?.aborted) {
+      throw new DOMException('Render cancelled.', 'AbortError');
+    }
+  };
+  throwIfAborted();
+
+  const resolvedSourceUrl =
+    params.sourceVideoUrl ||
+    (uploadedVideoEl && params.hasUploadedVideo !== false && uploadedVideoEl.currentSrc
+      ? uploadedVideoEl.currentSrc
+      : '');
+
+  try {
+    const colabResult = await tryRenderClipViaColabGpu({
+      clip,
+      project,
+      sourceVideoUrl: resolvedSourceUrl || undefined,
+      driveSourceFileId: params.driveSourceFileId,
+      driveSourceFileName: params.driveSourceFileName,
+      signal,
+      onProgress,
+      onProgressEvent,
+    });
+    if (colabResult) {
+      return {
+        blob: colabResult.blob,
+        mimeType: colabResult.mimeType,
+        durationSec: colabResult.durationSec,
+        sourceKind: 'real-mp4',
+      };
+    }
+  } catch (colabErr) {
+    if (signal?.aborted || (colabErr instanceof DOMException && colabErr.name === 'AbortError')) {
+      throw colabErr;
+    }
+    console.warn('Colab GPU bridge fallback to browser renderer:', colabErr);
+    onProgress?.('Colab GPU unavailable mid-job; continuing in browser renderer…');
+  }
 
   if (typeof MediaRecorder === 'undefined') {
     throw new Error('Video recording (MediaRecorder) is unavailable in this browser. Please use Chrome or Edge.');
@@ -228,6 +273,14 @@ export async function renderVerticalShortVideo(params: {
       : '');
 
   if (sourceVideoSrc) {
+    onProgressEvent?.({
+      phase: 'preparing',
+      phasePercent: 35,
+      stageLabel: 'Decoding source video stream…',
+      detailText: 'Checking video dimensions, duration, and audio tracks.',
+      clipCurrentSec: 0,
+      clipDurationSec: effectiveDur,
+    });
     try {
       const cloneVid = document.createElement('video');
       cloneVid.playsInline = true;
@@ -270,6 +323,15 @@ export async function renderVerticalShortVideo(params: {
     activeVideoEl.load();
     throw new RealVideoRequiredError(rangeError);
   }
+  throwIfAborted();
+  onProgressEvent?.({
+    phase: 'preparing',
+    phasePercent: 85,
+    stageLabel: 'Initializing 9:16 compositor & audio ducking…',
+    detailText: 'Preparing Gemini Speaker Spotlight framing and WebAudio track mixer.',
+    clipCurrentSec: 0,
+    clipDurationSec: effectiveDur,
+  });
 
   const canvas = document.createElement('canvas');
   canvas.width = 540;
@@ -278,6 +340,10 @@ export async function renderVerticalShortVideo(params: {
   if (!ctx) {
     throw new Error('Canvas 2D context is unavailable in this browser.');
   }
+  const blurCanvas = document.createElement('canvas');
+  blurCanvas.width = 135;
+  blurCanvas.height = 240;
+  const blurCtx = blurCanvas.getContext('2d');
 
   const renderDurationSec = Math.min(params.maxDurationSec ?? effectiveDur, effectiveDur);
 
@@ -497,8 +563,6 @@ export async function renderVerticalShortVideo(params: {
       (copyrightSafe ? 1 + activeCutInfo.cutProgress * 0.04 : 1);
 
     if (cropMode === 'smart-blur' || cropMode === 'split-commentary') {
-      ctx.save();
-      ctx.filter = 'blur(26px) brightness(0.42) saturate(1.18)';
       const bgRect = computeCropRect({
         sourceWidth: sw,
         sourceHeight: sh,
@@ -509,8 +573,34 @@ export async function renderVerticalShortVideo(params: {
         focalY: spotlight.focalY,
         zoom: 1.15,
       });
-      ctx.drawImage(activeVideoEl!, sx, sy, sw, sh, bgRect.dx, bgRect.dy, bgRect.dw, bgRect.dh);
-      ctx.restore();
+      if (blurCtx) {
+        const scaleX = blurCanvas.width / canvas.width;
+        const scaleY = blurCanvas.height / canvas.height;
+        blurCtx.clearRect(0, 0, blurCanvas.width, blurCanvas.height);
+        blurCtx.save();
+        blurCtx.filter = 'blur(7px) brightness(0.42) saturate(1.18)';
+        blurCtx.drawImage(
+          activeVideoEl!,
+          sx,
+          sy,
+          sw,
+          sh,
+          bgRect.dx * scaleX,
+          bgRect.dy * scaleY,
+          bgRect.dw * scaleX,
+          bgRect.dh * scaleY
+        );
+        blurCtx.restore();
+        ctx.save();
+        ctx.imageSmoothingEnabled = true;
+        ctx.drawImage(blurCanvas, 0, 0, canvas.width, canvas.height);
+        ctx.restore();
+      } else {
+        ctx.save();
+        ctx.filter = 'blur(26px) brightness(0.42) saturate(1.18)';
+        ctx.drawImage(activeVideoEl!, sx, sy, sw, sh, bgRect.dx, bgRect.dy, bgRect.dw, bgRect.dh);
+        ctx.restore();
+      }
     }
 
     ctx.save();
@@ -649,12 +739,22 @@ export async function renderVerticalShortVideo(params: {
     return activeCutInfo;
   };
 
+  drawCompositeFrame(0);
   onProgress?.(`Step 1/3 · Rendering real 9:16 cropped video${capturedRealAudio ? ' + audio' : ''}...`);
+  onProgressEvent?.({
+    phase: 'rendering',
+    phasePercent: 1,
+    stageLabel: `Rendering 9:16 frames${capturedRealAudio || hasMusicBed ? ' + ducked audio' : ''}`,
+    detailText: `${renderDurationSec.toFixed(1)}s vertical export · Gemini Speaker Spotlight active`,
+    clipCurrentSec: 0,
+    clipDurationSec: renderDurationSec,
+  });
 
   recorder.start(250);
-  const renderStartedAt = Date.now();
+  let rawBlob: Blob | null = null;
 
   try {
+    throwIfAborted();
     // Smooth real-time playback so real MP4 footage + real audio stay in crisp lip-sync
     const firstCut = getActiveCutAtTime(cuts, 0);
     const startTarget = baseOffset + firstCut.sourceOffsetSec;
@@ -668,13 +768,18 @@ export async function renderVerticalShortVideo(params: {
     await activeVideoEl.play().catch(() => {
       throw new Error('Playback failed. Check the original file and allow video playback before retrying.');
     });
+    // Allow MediaRecorder & captureStream one beat to lock onto the active surface
+    await new Promise((r) => window.setTimeout(r, 80));
+    drawCompositeFrame(0);
 
+    const renderStartedAt = Date.now();
     const loopStart = Date.now();
-    let lastReportedSec = -1;
+    let lastReportedBucket = -1;
     let lastCutId = firstCut.cut?.id || '';
     const maxWallMs = renderDurationSec * 1000 + 8000;
 
     while (true) {
+      throwIfAborted();
       const elapsedMs = Date.now() - loopStart;
       const t = elapsedMs / 1000;
       if (t >= renderDurationSec || Date.now() - renderStartedAt > maxWallMs) break;
@@ -690,19 +795,29 @@ export async function renderVerticalShortVideo(params: {
         }
       }
 
-      const wholeSec = Math.floor(t);
-      if (wholeSec !== lastReportedSec) {
-        lastReportedSec = wholeSec;
-        const pct = Math.min(99, Math.round((t / renderDurationSec) * 100));
+      // Report smooth 250ms buckets so animated progress bar + ETA tick fluidly
+      const bucket = Math.floor(t * 4);
+      if (bucket !== lastReportedBucket) {
+        lastReportedBucket = bucket;
+        const pct = Math.min(99, Math.max(1, Math.round((t / renderDurationSec) * 100)));
+        const activeLabel = cutInfo.cut?.label ? ` · ${cutInfo.cut.label}` : '';
         onProgress?.(
           `Step 1/3 · Rendering real 9:16 video${capturedRealAudio || hasMusicBed ? ' + ducked audio' : ''} (${pct}%)...`
         );
+        onProgressEvent?.({
+          phase: 'rendering',
+          phasePercent: pct,
+          stageLabel: `Rendering 9:16 video${capturedRealAudio || hasMusicBed ? ' + ducked audio' : ''}`,
+          detailText: `Capturing frame ${Math.min(renderDurationSec, t).toFixed(1)}s / ${renderDurationSec.toFixed(1)}s${activeLabel}`,
+          clipCurrentSec: Math.min(renderDurationSec, t),
+          clipDurationSec: renderDurationSec,
+        });
       }
 
       await new Promise((r) => window.setTimeout(r, Math.round(1000 / fps)));
     }
     activeVideoEl.pause();
-  } finally {
+
     if (recorder.state === 'recording') {
       try {
         recorder.requestData();
@@ -718,9 +833,20 @@ export async function renderVerticalShortVideo(params: {
       resolveDone(new Blob(chunks, { type: baseMime }));
     }
 
-    window.setTimeout(() => {
+    const stopTimer = window.setTimeout(() => {
       resolveDone(new Blob(chunks, { type: baseMime }));
     }, 3000);
+    rawBlob = await donePromise;
+    window.clearTimeout(stopTimer);
+  } finally {
+    if (recorder.state === 'recording') {
+      try {
+        recorder.stop();
+      } catch {
+        // ignore
+      }
+    }
+    resolveDone(new Blob(chunks, { type: baseMime }));
 
     if (musicSourceNode) {
       try {
@@ -753,14 +879,26 @@ export async function renderVerticalShortVideo(params: {
     }
   }
 
-  const rawBlob = await donePromise;
+  throwIfAborted();
   if (!rawBlob || rawBlob.size < 100) {
     throw new Error('Browser video renderer produced an empty clip. Please retry or use Chrome/Edge.');
   }
+  throwIfAborted();
+
+  onProgressEvent?.({
+    phase: 'rendering',
+    phasePercent: 100,
+    stageLabel: 'Captured all 9:16 video frames',
+    detailText: 'Handing off to H.264 MP4 encoder…',
+    clipCurrentSec: renderDurationSec,
+    clipDurationSec: renderDurationSec,
+  });
 
   const finalVideo = params.skipMp4Transcode
     ? { blob: rawBlob, mimeType: baseMime }
-    : await transcodeVideoToMp4(rawBlob, onProgress);
+    : await transcodeVideoToMp4(rawBlob, onProgress, onProgressEvent, signal);
+
+  throwIfAborted();
 
   return {
     blob: finalVideo.blob,

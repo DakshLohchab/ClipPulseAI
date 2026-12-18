@@ -6,6 +6,7 @@ import {
   CheckCircle2,
   CloudUpload,
   CopyCheck,
+  Cpu,
   Crop,
   Download,
   ExternalLink,
@@ -53,6 +54,7 @@ import {
   computeCopyrightSafetyScore,
   computeDuckingGain,
   computeEffectiveCutDuration,
+  computePreviewSeekTarget,
   formatSeconds,
   generateCapCutJson,
   generateEditScript,
@@ -75,6 +77,16 @@ import {
   renderMusicTrackBuffer,
   ROYALTY_FREE_MUSIC_TRACKS,
 } from '../utils/musicEngine';
+import {
+  applyRenderProgressEvent,
+  createInitialRenderSnapshot,
+  isSourceMissingErrorMessage,
+  type RenderProgressEvent,
+  type RenderProgressSnapshot,
+  type RenderWorkflowKind,
+} from '../utils/renderProgress';
+import type { ColabBridgeStatus } from '../utils/colabMcpBridge';
+import { VideoRenderModal } from './VideoRenderModal';
 
 interface ShortsStudioViewProps {
   projects: VideoProject[];
@@ -85,8 +97,16 @@ interface ShortsStudioViewProps {
   hasYouTubeToken: boolean;
   driveAccessToken: string | null;
   driveRefreshNonce?: number;
-  projectSourceVideos?: Record<string, { url: string; fileName: string }>;
-  onAttachProjectSourceVideo?: (projectId: string, url: string, fileName: string) => void;
+  projectSourceVideos?: Record<string, { url: string; fileName: string; driveFileId?: string }>;
+  onAttachProjectSourceVideo?: (
+    projectId: string,
+    url: string,
+    fileName: string,
+    driveFileId?: string
+  ) => void;
+  colabStatus?: ColabBridgeStatus | null;
+  preferColabGpu?: boolean;
+  onOpenColabSettings?: () => void;
   connectedChannelTitle?: string;
   onConnectYouTube: () => Promise<void>;
   onConnectDrive: () => Promise<void>;
@@ -106,8 +126,11 @@ interface ShortsStudioViewProps {
       hasUploadedVideo?: boolean;
       videoStartsAtClipStart?: boolean;
       preRenderedVideo?: { blob: Blob; mimeType: string } | null;
+      autoSaveToDrive?: boolean;
       stayInStudio?: boolean;
+      signal?: AbortSignal;
       onProgress?: (stage: string) => void;
+      onProgressEvent?: (ev: RenderProgressEvent) => void;
     }
   ) => Promise<{
     mode: 'youtube' | 'sandbox';
@@ -115,6 +138,11 @@ interface ShortsStudioViewProps {
     status: 'published' | 'scheduled';
     youtubeVideoId: string;
     requestLog: string;
+    driveFileId?: string;
+    driveFileUrl?: string;
+    driveFileName?: string;
+    fileSizeBytes?: number;
+    mimeType?: string;
   } | void>;
   onSaveExportToDrive: (fileName: string, content: string, mimeType: string) => Promise<void>;
   onSaveVideoToDrive: (
@@ -131,7 +159,9 @@ interface ShortsStudioViewProps {
       privacyStatus?: PrivacyStatus;
       scheduledFor?: string;
       stayInStudio?: boolean;
+      signal?: AbortSignal;
       onProgress?: (stage: string) => void;
+      onProgressEvent?: (ev: RenderProgressEvent) => void;
     }
   ) => Promise<{
     mode: 'youtube' | 'sandbox';
@@ -139,6 +169,11 @@ interface ShortsStudioViewProps {
     status: 'published' | 'scheduled';
     youtubeVideoId: string;
     requestLog: string;
+    driveFileId?: string;
+    driveFileUrl?: string;
+    driveFileName?: string;
+    fileSizeBytes?: number;
+    mimeType?: string;
   } | void>;
 }
 
@@ -195,6 +230,9 @@ export const ShortsStudioView: React.FC<ShortsStudioViewProps> = ({
   driveRefreshNonce = 0,
   projectSourceVideos,
   onAttachProjectSourceVideo,
+  colabStatus,
+  preferColabGpu = true,
+  onOpenColabSettings,
   connectedChannelTitle,
   onConnectYouTube,
   onConnectDrive,
@@ -252,6 +290,17 @@ export const ShortsStudioView: React.FC<ShortsStudioViewProps> = ({
   const videoLoadState = !uploadedVideoUrl ? 'fallback_embed'
     : decoded?.url !== uploadedVideoUrl ? 'loading'
     : decoded.duration > 0 ? 'ready' : 'error';
+  const [mp4PlaybackState, setMp4PlaybackState] = useState<
+    'idle' | 'playing' | 'paused' | 'buffering' | 'error'
+  >('idle');
+  const [ytPlayerState, setYtPlayerState] = useState<
+    'loading' | 'playing' | 'paused' | 'buffering' | 'error'
+  >('loading');
+  const [ytErrorMessage, setYtErrorMessage] = useState<string | null>(null);
+  const [ytEmbedStalled, setYtEmbedStalled] = useState(false);
+  const [interactiveYtControls, setInteractiveYtControls] = useState(false);
+  const [renderModalSnapshot, setRenderModalSnapshot] = useState<RenderProgressSnapshot | null>(null);
+  const renderAbortRef = useRef<AbortController | null>(null);
   const [isMuted, setIsMuted] = useState(true);
   const [publishPrivacy, setPublishPrivacy] = useState<PrivacyStatus>('public');
   const [scheduleDateTime, setScheduleDateTime] = useState(() => {
@@ -289,6 +338,8 @@ export const ShortsStudioView: React.FC<ShortsStudioViewProps> = ({
   const auditionTimerRef = useRef<number | null>(null);
   const spotlightAutoKeyRef = useRef<string>('');
   const spotlightRequest = useRef(0);
+  const lastStudioActionRef = useRef<'render' | 'drive-save' | 'publish' | 'schedule' | null>(null);
+  const pendingAutoResumeRef = useRef<'render' | 'drive-save' | 'publish' | 'schedule' | null>(null);
   useEffect(() => {
     spotlightRequest.current++;
     setIsAnalyzingSpotlight(false);
@@ -363,61 +414,314 @@ export const ShortsStudioView: React.FC<ShortsStudioViewProps> = ({
     return Math.max(4, eff || Math.max(5, draft.endTime - draft.startTime));
   }, [draft, activeCuts]);
 
-  // Synchronized multi-cut playback loop for 9:16 preview
+  const hasValidYtId = /^[a-zA-Z0-9_-]{11}$/.test(activeProject?.youtubeVideoId || '');
+  const isUsingYouTubeEmbed =
+    previewSource === 'youtube' ||
+    (!uploadedVideoUrl && videoLoadState === 'fallback_embed' && hasValidYtId);
+
+  const startRenderModal = (workflow: RenderWorkflowKind, clipTitle: string) => {
+    renderAbortRef.current?.abort();
+    const ctrl = new AbortController();
+    renderAbortRef.current = ctrl;
+    setRenderModalSnapshot(createInitialRenderSnapshot(workflow, clipTitle));
+    return ctrl;
+  };
+
+  const pushRenderEvent = (ev: RenderProgressEvent) => {
+    setRenderModalSnapshot((prev) => (prev ? applyRenderProgressEvent(prev, ev) : prev));
+  };
+
+  const completeRenderModal = (extras?: {
+    stageLabel?: string;
+    detailText?: string;
+    youtubeVideoId?: string;
+    driveFileUrl?: string;
+    driveFileName?: string;
+    fileSizeBytes?: number;
+    mimeType?: string;
+  }) => {
+    setRenderModalSnapshot((prev) =>
+      prev
+        ? {
+            ...applyRenderProgressEvent(prev, {
+              phase: 'completed',
+              phasePercent: 100,
+              stageLabel: extras?.stageLabel || 'Completed successfully',
+              detailText: extras?.detailText || 'Your 9:16 vertical Short is ready.',
+            }),
+            youtubeVideoId: extras?.youtubeVideoId ?? prev.youtubeVideoId,
+            driveFileUrl: extras?.driveFileUrl ?? prev.driveFileUrl,
+            driveFileName: extras?.driveFileName ?? prev.driveFileName,
+            fileSizeBytes: extras?.fileSizeBytes ?? prev.fileSizeBytes,
+            mimeType: extras?.mimeType ?? prev.mimeType,
+          }
+        : null
+    );
+  };
+
+  const failRenderModal = (message: string) => {
+    setRenderModalSnapshot((prev) =>
+      prev
+        ? {
+            ...prev,
+            failedPhase:
+              prev.phase !== 'error' && prev.phase !== 'completed' ? prev.phase : prev.failedPhase,
+            phase: 'error',
+            stageLabel: 'Render stopped',
+            errorMessage: message,
+            detailText: message,
+            requiresSourceVideo: isSourceMissingErrorMessage(message),
+            etaSeconds: null,
+          }
+        : null
+    );
+  };
+
+  const handleCancelActiveRender = () => {
+    renderAbortRef.current?.abort();
+    setRenderModalSnapshot(null);
+    setPublishProgress(null);
+    setIsExportingVideo(false);
+    setIsSavingMp4ToDrive(false);
+    setIsPublishing(false);
+    setStatusMessage('Render cancelled.');
+  };
+
+  // Reset embed telemetry whenever project/clip/source switches
+  useEffect(() => {
+    setYtPlayerState('loading');
+    setYtErrorMessage(null);
+    setYtEmbedStalled(false);
+    setInteractiveYtControls(false);
+    setMp4PlaybackState('idle');
+  }, [activeProject?.id, activeClip?.id, uploadedVideoUrl, previewSource]);
+
+  // Flag YouTube iframe stalls honestly if embed stays buffering/unstarted for >3.5s
+  useEffect(() => {
+    if (!isUsingYouTubeEmbed || !isPlaying || ytPlayerState === 'playing' || ytPlayerState === 'error') {
+      setYtEmbedStalled(false);
+      return;
+    }
+    const timer = window.setTimeout(() => {
+      setYtEmbedStalled(true);
+    }, 3500);
+    return () => window.clearTimeout(timer);
+  }, [isUsingYouTubeEmbed, isPlaying, ytPlayerState, activeProject?.id, activeClip?.id]);
+
+  // Subscribe to official YouTube IFrame postMessage state & playback time updates
+  useEffect(() => {
+    if (!isUsingYouTubeEmbed || !draft) return;
+    const handleMessage = (event: MessageEvent) => {
+      if (typeof event.origin === 'string' && !/youtube(-nocookie)?\.com$/i.test(new URL(event.origin).hostname)) {
+        return;
+      }
+      let payload: { event?: string; info?: unknown } | null = null;
+      if (typeof event.data === 'string') {
+        try {
+          payload = JSON.parse(event.data) as { event?: string; info?: unknown };
+        } catch {
+          return;
+        }
+      } else if (event.data && typeof event.data === 'object') {
+        payload = event.data as { event?: string; info?: unknown };
+      }
+      if (!payload) return;
+
+      if (payload.event === 'onReady') {
+        setYtPlayerState((prev) => (prev === 'playing' ? 'playing' : 'paused'));
+        setYtEmbedStalled(false);
+        const frameWin = youtubeIframeRef.current?.contentWindow;
+        if (frameWin && isPlaying) {
+          frameWin.postMessage(
+            JSON.stringify({ event: 'command', func: isMuted ? 'mute' : 'unMute', args: [] }),
+            '*'
+          );
+          frameWin.postMessage(
+            JSON.stringify({ event: 'command', func: 'playVideo', args: [] }),
+            '*'
+          );
+        }
+      } else if (payload.event === 'onError') {
+        const code = Number(payload.info);
+        const reason =
+          code === 101 || code === 150
+            ? 'This YouTube creator disabled embedded playback. Load the source MP4 below to preview & render.'
+            : code === 100
+              ? 'This YouTube video is private or unavailable for embed preview.'
+              : 'YouTube embed player could not start playback. Tap Play in player or load your source MP4.';
+        setYtPlayerState('error');
+        setYtErrorMessage(reason);
+      } else if (payload.event === 'infoDelivery' && payload.info && typeof payload.info === 'object') {
+        const info = payload.info as { playerState?: number; currentTime?: number };
+        if (typeof info.playerState === 'number') {
+          if (info.playerState === 1) {
+            setYtPlayerState('playing');
+            setYtEmbedStalled(false);
+          } else if (info.playerState === 2 || info.playerState === 5) {
+            setYtPlayerState('paused');
+          } else if (info.playerState === 3) {
+            setYtPlayerState('buffering');
+          } else if (info.playerState === 0) {
+            // Loop cleanly back to clip start
+            setCurrentTime(0);
+            const frameWin = youtubeIframeRef.current?.contentWindow;
+            if (frameWin && isPlaying) {
+              frameWin.postMessage(
+                JSON.stringify({ event: 'command', func: 'seekTo', args: [draft.startTime, true] }),
+                '*'
+              );
+              frameWin.postMessage(
+                JSON.stringify({ event: 'command', func: 'playVideo', args: [] }),
+                '*'
+              );
+            }
+          }
+        }
+        if (typeof info.currentTime === 'number' && Number.isFinite(info.currentTime)) {
+          const rel = Math.max(0, info.currentTime - draft.startTime);
+          if (info.currentTime >= draft.endTime - 0.15 && isPlaying) {
+            setCurrentTime(0);
+            youtubeIframeRef.current?.contentWindow?.postMessage(
+              JSON.stringify({ event: 'command', func: 'seekTo', args: [draft.startTime, true] }),
+              '*'
+            );
+          } else if (rel <= clipDuration + 0.5) {
+            setCurrentTime(Number(Math.min(clipDuration, rel).toFixed(2)));
+          }
+        }
+      }
+    };
+
+    window.addEventListener('message', handleMessage);
+    return () => window.removeEventListener('message', handleMessage);
+  }, [isUsingYouTubeEmbed, draft?.id, draft?.startTime, draft?.endTime, clipDuration, isPlaying, isMuted]);
+
+  // Synchronized timeline loop ONLY when actually playing (stops phantom progress bar racing when paused/buffering!)
   useEffect(() => {
     if (!isPlaying || !draft) return;
-    const interval = window.setInterval(() => {
-      setCurrentTime((prev) => {
-        const next = prev + 0.1;
-        return next >= clipDuration ? 0 : Number(next.toFixed(2));
-      });
-    }, 100);
-    return () => window.clearInterval(interval);
-  }, [isPlaying, clipDuration, draft?.id]);
+    if (isUsingYouTubeEmbed && ytPlayerState !== 'playing') {
+      return;
+    }
+    if (!isUsingYouTubeEmbed && activeVideoUrl && videoLoadState === 'ready') {
+      // Read real <video> playhead directly so video & overlays stay locked without seek fighting
+      const syncId = window.setInterval(() => {
+        const vid = uploadedVideoRef.current;
+        if (!vid || vid.paused || vid.ended || !Number.isFinite(vid.duration) || vid.duration <= 0) {
+          return;
+        }
+        const seekInfo = computePreviewSeekTarget({
+          videoDuration: vid.duration,
+          clipStartTime: draft.startTime || 0,
+          sourceOffsetSec: 0,
+        });
+        const localTime = Math.max(0, vid.currentTime - seekInfo.effectiveOffsetSec);
+        const loopLimit = seekInfo.isClippedToFile
+          ? Math.min(clipDuration, Math.max(1, vid.duration - 0.25))
+          : clipDuration;
+        if (localTime >= loopLimit) {
+          const resetTarget = computePreviewSeekTarget({
+            videoDuration: vid.duration,
+            clipStartTime: draft.startTime || 0,
+            sourceOffsetSec: 0,
+          }).targetSec;
+          vid.currentTime = resetTarget;
+          setCurrentTime(0);
+        } else {
+          setCurrentTime(Number(localTime.toFixed(2)));
+        }
+      }, 100);
+      return () => window.clearInterval(syncId);
+    }
 
-  // Sync active video (attached original) playback + mute state
+    if (isUsingYouTubeEmbed && ytPlayerState === 'playing') {
+      const interval = window.setInterval(() => {
+        setCurrentTime((prev) => {
+          const next = prev + 0.1;
+          return next >= clipDuration ? 0 : Number(next.toFixed(2));
+        });
+      }, 100);
+      return () => window.clearInterval(interval);
+    }
+  }, [isPlaying, clipDuration, draft?.id, draft?.startTime, isUsingYouTubeEmbed, ytPlayerState, activeVideoUrl, videoLoadState]);
+
+  const seekPreviewToTimelineSec = (timelineSec: number) => {
+    if (!draft) return;
+    const clampedTimeline = Math.max(0, Math.min(clipDuration, timelineSec));
+    setCurrentTime(clampedTimeline);
+    const cutState = getActiveCutAtTime(activeCuts, clampedTimeline);
+
+    const vid = uploadedVideoRef.current;
+    if (vid && activeVideoUrl && videoLoadState === 'ready' && Number.isFinite(vid.duration) && vid.duration > 0) {
+      const seekInfo = computePreviewSeekTarget({
+        videoDuration: vid.duration,
+        clipStartTime: draft.startTime || 0,
+        sourceOffsetSec: cutState.sourceOffsetSec,
+      });
+      vid.currentTime = seekInfo.targetSec;
+    }
+
+    const frameWin = youtubeIframeRef.current?.contentWindow;
+    if (frameWin && isUsingYouTubeEmbed) {
+      try {
+        frameWin.postMessage(
+          JSON.stringify({
+            event: 'command',
+            func: 'seekTo',
+            args: [Math.max(0, (draft.startTime || 0) + cutState.sourceOffsetSec), true],
+          }),
+          '*'
+        );
+      } catch {
+        // ignore cross-origin race
+      }
+    }
+  };
+
+  // Sync play/pause & mute state cleanly without continuous seek collisions
   useEffect(() => {
     const vid = uploadedVideoRef.current;
-    if (vid && activeVideoUrl && draft) {
+    if (vid && activeVideoUrl && draft && videoLoadState === 'ready' && !isUsingYouTubeEmbed) {
       vid.muted = isMuted;
       if (isPlaying) {
-        void vid.play().catch(() => {});
+        const seekInfo = computePreviewSeekTarget({
+          videoDuration: vid.duration,
+          clipStartTime: draft.startTime || 0,
+          sourceOffsetSec: getActiveCutAtTime(activeCuts, currentTime).sourceOffsetSec,
+        });
+        if (Math.abs(vid.currentTime - seekInfo.targetSec) > 1.2) {
+          vid.currentTime = seekInfo.targetSec;
+        }
+        void vid.play().catch(() => {
+          // If unmuted autoplay was blocked by browser policy, mute & play smoothly or pause cleanly
+          if (!vid.muted) {
+            vid.muted = true;
+            setIsMuted(true);
+            void vid.play().catch(() => setIsPlaying(false));
+          } else {
+            setIsPlaying(false);
+          }
+        });
       } else {
         vid.pause();
       }
     }
-    // Also control chromeless YouTube iframe via postMessage API when active
+
     const frameWin = youtubeIframeRef.current?.contentWindow;
-    if (frameWin) {
+    if (frameWin && isUsingYouTubeEmbed) {
       try {
         frameWin.postMessage(
-          JSON.stringify({ event: 'command', func: isPlaying ? 'playVideo' : 'pauseVideo', args: [] }),
+          JSON.stringify({ event: 'command', func: isMuted ? 'mute' : 'unMute', args: [] }),
           '*'
         );
         frameWin.postMessage(
-          JSON.stringify({ event: 'command', func: isMuted ? 'mute' : 'unMute', args: [] }),
+          JSON.stringify({ event: 'command', func: isPlaying ? 'playVideo' : 'pauseVideo', args: [] }),
           '*'
         );
       } catch {
         // Ignore cross-origin postMessage startup race
       }
     }
-  }, [isPlaying, isMuted, activeVideoUrl, videoLoadState, previewSource, draft?.id]);
-
-  // Sync timestamp & multi-cut dead-air jump cuts frame-accurately on real video
-  useEffect(() => {
-    const vid = uploadedVideoRef.current;
-    if (!vid || !activeVideoUrl || !draft || videoLoadState !== 'ready') return;
-    const cutState = getActiveCutAtTime(activeCuts, currentTime);
-    if (Number.isFinite(vid.duration) && vid.duration > 0) {
-      const effectiveOffset = draft.startTime || 0;
-      const targetSec = effectiveOffset + cutState.sourceOffsetSec;
-      const clamped = Math.max(0, Math.min(vid.duration - 0.1, targetSec));
-      if (!isPlaying ? Math.abs(vid.currentTime - clamped) > 0.08 : Math.abs(vid.currentTime - clamped) > 0.65) {
-        vid.currentTime = clamped;
-      }
-    }
-  }, [currentTime, isPlaying, activeVideoUrl, videoLoadState, draft, activeCuts]);
+  }, [isPlaying, isMuted, activeVideoUrl, videoLoadState, isUsingYouTubeEmbed, draft?.id]);
 
   const stopMusicPlayback = () => {
     if (auditionTimerRef.current !== null) {
@@ -564,6 +868,20 @@ export const ShortsStudioView: React.FC<ShortsStudioViewProps> = ({
     : sourceRangeError(decoded?.duration || 0, draft?.startTime || 0, activeCuts);
   useEffect(() => { if (!sourceIssue) setRealVideoGate(null); }, [sourceIssue]);
   const hasDirectMp4Source = !sourceIssue && draft?.projectId === activeProject?.id;
+  useEffect(() => {
+    if (!hasDirectMp4Source || !pendingAutoResumeRef.current) return;
+    const actionToResume = pendingAutoResumeRef.current;
+    pendingAutoResumeRef.current = null;
+    if (actionToResume === 'render') {
+      void handleRenderVerticalVideo();
+    } else if (actionToResume === 'drive-save') {
+      void handleSaveMp4ToDrive(false);
+    } else if (actionToResume === 'publish') {
+      void handlePublishAction(true);
+    } else if (actionToResume === 'schedule') {
+      void handlePublishAction(false);
+    }
+  }, [hasDirectMp4Source]);
   useEffect(() => {
     if (!draft || draft.id !== activeClip?.id || draft.aiSpotlightTracking === false || !hasDirectMp4Source || draft.cropKeyframes?.length || isAnalyzingSpotlight) return;
     const autoKey = draft.id + ':' + activeVideoUrl;
@@ -744,6 +1062,9 @@ export const ShortsStudioView: React.FC<ShortsStudioViewProps> = ({
     if (!file) return;
     const objectUrl = URL.createObjectURL(file);
     e.target.value = '';
+    if (realVideoGate && lastStudioActionRef.current) {
+      pendingAutoResumeRef.current = lastStudioActionRef.current;
+    }
     if (activeProject?.id) {
       onAttachProjectSourceVideo?.(activeProject.id, objectUrl, file.name);
     }
@@ -761,8 +1082,27 @@ export const ShortsStudioView: React.FC<ShortsStudioViewProps> = ({
     return `ClipPulse_${slug || draft.id}_9x16.${ext}`;
   };
 
+  const handleFitClipToAttachedVideo = () => {
+    if (!draft || !decoded?.duration || decoded.duration <= 0) return;
+    const safeDur = Math.max(5, Math.min(60, Math.floor(decoded.duration)));
+    const nextCuts = buildDefaultCutList({ id: draft.id, startTime: 0, endTime: safeDur });
+    const nextDraft: GeneratedClip = {
+      ...draft,
+      startTime: 0,
+      endTime: safeDur,
+      startFormatted: formatSeconds(0),
+      endFormatted: formatSeconds(safeDur),
+      cuts: nextCuts,
+    };
+    setDraft(nextDraft);
+    setCurrentTime(0);
+    setRealVideoGate(null);
+    setStatusMessage(`Aligned clip range to 00:00 – ${formatSeconds(safeDur)} to match your attached video.`);
+  };
+
   // Client-side 9:16 vertical MP4 export strictly from real video footage (never Studio Canvas cards).
   const handleRenderVerticalVideo = async () => {
+    lastStudioActionRef.current = 'render';
     if (!hasDirectMp4Source) {
       setRealVideoGate({
         action: 'render',
@@ -772,6 +1112,7 @@ export const ShortsStudioView: React.FC<ShortsStudioViewProps> = ({
       return;
     }
 
+    const ctrl = startRenderModal('export-mp4', draft.title);
     setIsExportingVideo(true);
     setErrorMessage(null);
     setPublishError(null);
@@ -788,11 +1129,15 @@ export const ShortsStudioView: React.FC<ShortsStudioViewProps> = ({
         project: activeProject,
         uploadedVideoEl: uploadedVideoRef.current,
         sourceVideoUrl: uploadedVideoUrl || undefined,
+        driveSourceFileId: attached?.driveFileId,
+        driveSourceFileName: attached?.fileName,
         hasUploadedVideo: true,
+        signal: ctrl.signal,
         onProgress: (stage) => {
           setPublishProgress(stage);
           setStatusMessage(stage);
         },
+        onProgressEvent: pushRenderEvent,
       });
 
       const fileName = makeSafeMp4Name(rendered.mimeType);
@@ -804,14 +1149,22 @@ export const ShortsStudioView: React.FC<ShortsStudioViewProps> = ({
       URL.revokeObjectURL(dlUrl);
       setPublishProgress(null);
       const formatLabel = rendered.mimeType.includes('mp4') ? 'MP4' : 'WebM';
+      completeRenderModal({
+        stageLabel: `Exported 9:16 ${formatLabel} (${rendered.durationSec.toFixed(0)}s)`,
+        detailText: `Downloaded "${fileName}" with Gemini speaker framing & auto-ducked music.`,
+        fileSizeBytes: rendered.blob.size,
+        mimeType: rendered.mimeType,
+      });
       setStatusMessage(
         `Exported 9:16 ${formatLabel} (${rendered.durationSec}s, ${(rendered.blob.size / (1024 * 1024)).toFixed(2)} MB) with real video, captions & ducked music.`
       );
     } catch (err) {
+      if (err instanceof DOMException && err.name === 'AbortError') return;
       const msg =
         err instanceof Error
           ? err.message
           : 'Could not render MP4 in this browser. Load a source MP4 or pick one from Google Drive.';
+      failRenderModal(msg);
       setErrorMessage(msg);
       setPublishError(msg);
       setPublishProgress(null);
@@ -820,8 +1173,9 @@ export const ShortsStudioView: React.FC<ShortsStudioViewProps> = ({
     }
   };
 
-  // Reuse the rendered bytes after saving to Drive.
+  // Reuse the rendered bytes after saving to Drive; run unified 5-stage pipeline when uploading to YouTube.
   const handleSaveMp4ToDrive = async (andUploadToYouTube = false) => {
+    lastStudioActionRef.current = andUploadToYouTube ? 'publish' : 'drive-save';
     if (!driveAccessToken) {
       setStatusMessage('Connect Google Drive first to save MP4 files to Drive.');
       await onConnectDrive();
@@ -839,6 +1193,65 @@ export const ShortsStudioView: React.FC<ShortsStudioViewProps> = ({
       return;
     }
 
+    if (andUploadToYouTube) {
+      const ctrl = startRenderModal('auto-drive-youtube', draft.title);
+      setIsSavingMp4ToDrive(true);
+      setIsPublishing(true);
+      setErrorMessage(null);
+      setPublishError(null);
+      setPublishResult(null);
+      setRealVideoGate(null);
+      setPublishProgress('Step 1/4 · Rendering 9:16 MP4 → Drive → YouTube...');
+      try {
+        const res = await onScheduleClip(draft, {
+          privacyStatus: publishPrivacy,
+          publishNow: true,
+          uploadedVideoEl: uploadedVideoRef.current,
+          sourceVideoUrl: uploadedVideoUrl || undefined,
+          hasUploadedVideo: hasDirectMp4Source,
+          autoSaveToDrive: true,
+          stayInStudio: true,
+          signal: ctrl.signal,
+          onProgress: (stage) => {
+            setPublishProgress(stage);
+            setStatusMessage(stage);
+          },
+          onProgressEvent: pushRenderEvent,
+        });
+        if (res) {
+          setPublishResult({
+            mode: res.mode,
+            youtubeVideoId: res.youtubeVideoId,
+            status: res.status,
+            privacy: publishPrivacy,
+          });
+          completeRenderModal({
+            stageLabel: 'Saved to Drive & Uploaded to YouTube',
+            detailText: res.driveFileName
+              ? `Archived "${res.driveFileName}" on Drive & uploaded to YouTube (${res.youtubeVideoId})`
+              : `YouTube Video ID: ${res.youtubeVideoId}`,
+            youtubeVideoId: res.mode === 'youtube' ? res.youtubeVideoId : undefined,
+            driveFileUrl: res.driveFileUrl,
+            driveFileName: res.driveFileName,
+            fileSizeBytes: res.fileSizeBytes,
+            mimeType: res.mimeType,
+          });
+        }
+      } catch (err) {
+        if (err instanceof DOMException && err.name === 'AbortError') return;
+        const msg = err instanceof Error ? err.message : 'Automated Drive → YouTube upload failed.';
+        failRenderModal(msg);
+        setErrorMessage(msg);
+        setPublishError(msg);
+      } finally {
+        setPublishProgress(null);
+        setIsSavingMp4ToDrive(false);
+        setIsPublishing(false);
+      }
+      return;
+    }
+
+    const ctrl = startRenderModal('save-drive', draft.title);
     setIsSavingMp4ToDrive(true);
     setErrorMessage(null);
     setPublishError(null);
@@ -854,50 +1267,33 @@ export const ShortsStudioView: React.FC<ShortsStudioViewProps> = ({
         project: activeProject,
         uploadedVideoEl: uploadedVideoRef.current,
         sourceVideoUrl: uploadedVideoUrl || undefined,
+        driveSourceFileId: attached?.driveFileId,
+        driveSourceFileName: attached?.fileName,
         hasUploadedVideo: true,
+        signal: ctrl.signal,
         onProgress: (stage) => {
           setPublishProgress(stage);
           setStatusMessage(stage);
         },
+        onProgressEvent: pushRenderEvent,
       });
 
       const fileName = makeSafeMp4Name(rendered.mimeType);
       setPublishProgress(null);
-      await onSaveVideoToDrive(
-        fileName,
-        rendered.blob,
-        rendered.mimeType,
-        andUploadToYouTube
-          ? async () => {
-              setIsPublishing(true);
-              try {
-                const res = await onScheduleClip(draft, {
-                  publishNow: true,
-                  preRenderedVideo: { blob: rendered.blob, mimeType: rendered.mimeType },
-                  privacyStatus: publishPrivacy,
-                  stayInStudio: true,
-                  onProgress: (stage) => {
-                    setPublishProgress(stage);
-                    setStatusMessage(stage);
-                  },
-                });
-                if (res) {
-                  setPublishResult({
-                    mode: res.mode,
-                    youtubeVideoId: res.youtubeVideoId,
-                    status: res.status,
-                    privacy: publishPrivacy,
-                  });
-                }
-              } finally {
-                setPublishProgress(null);
-                setIsPublishing(false);
-              }
-            }
-          : undefined
-      );
+      pushRenderEvent({
+        phase: 'saving-drive',
+        phasePercent: 25,
+        stageLabel: 'Ready to save MP4 to Google Drive',
+        detailText: 'Confirm in dialog to save to your Drive.',
+        bytesUploaded: 0,
+        bytesTotal: rendered.blob.size,
+      });
+      setRenderModalSnapshot(null);
+      await onSaveVideoToDrive(fileName, rendered.blob, rendered.mimeType);
     } catch (err) {
+      if (err instanceof DOMException && err.name === 'AbortError') return;
       const msg = err instanceof Error ? err.message : 'Failed to prepare MP4 for Google Drive.';
+      failRenderModal(msg);
       setErrorMessage(msg);
       setPublishError(msg);
       setPublishProgress(null);
@@ -907,6 +1303,7 @@ export const ShortsStudioView: React.FC<ShortsStudioViewProps> = ({
   };
 
   const handlePublishAction = async (publishNow: boolean) => {
+    lastStudioActionRef.current = publishNow ? 'publish' : 'schedule';
     if (hasYouTubeToken && !hasDirectMp4Source) {
       setRealVideoGate({
         action: publishNow ? 'publish' : 'schedule',
@@ -915,13 +1312,17 @@ export const ShortsStudioView: React.FC<ShortsStudioViewProps> = ({
       return;
     }
 
+    const workflow: RenderWorkflowKind = driveAccessToken ? 'auto-drive-youtube' : 'youtube-publish';
+    const ctrl = hasYouTubeToken ? startRenderModal(workflow, draft.title) : null;
     setIsPublishing(true);
     setErrorMessage(null);
     setPublishError(null);
     setPublishResult(null);
     setRealVideoGate(null);
     const initialStage = hasYouTubeToken
-      ? 'Step 1/3 · Rendering real 9:16 MP4 with Gemini framing & ducking...'
+      ? driveAccessToken
+        ? 'Step 1/4 · Rendering 9:16 MP4 → Saving to Drive → Uploading to YouTube...'
+        : 'Step 1/3 · Rendering real 9:16 MP4 with Gemini framing & ducking...'
       : 'Saving to Sandbox Preview queue...';
     setPublishProgress(initialStage);
     setStatusMessage(initialStage);
@@ -933,11 +1334,14 @@ export const ShortsStudioView: React.FC<ShortsStudioViewProps> = ({
         uploadedVideoEl: uploadedVideoRef.current,
         sourceVideoUrl: uploadedVideoUrl || undefined,
         hasUploadedVideo: hasDirectMp4Source,
+        autoSaveToDrive: Boolean(driveAccessToken),
         stayInStudio: true,
+        signal: ctrl?.signal,
         onProgress: (stage) => {
           setPublishProgress(stage);
           setStatusMessage(stage);
         },
+        onProgressEvent: hasYouTubeToken ? pushRenderEvent : undefined,
       });
       if (result) {
         setPublishResult({
@@ -946,14 +1350,36 @@ export const ShortsStudioView: React.FC<ShortsStudioViewProps> = ({
           status: result.status,
           privacy: publishPrivacy,
         });
+        if (hasYouTubeToken) {
+          completeRenderModal({
+            stageLabel:
+              result.status === 'scheduled'
+                ? 'Scheduled on YouTube'
+                : result.driveFileName
+                  ? 'Saved to Drive & Uploaded to YouTube'
+                  : 'Uploaded to YouTube',
+            detailText: result.driveFileName
+              ? `Archived "${result.driveFileName}" on Drive & uploaded to YouTube (${result.youtubeVideoId})`
+              : `Video ID: ${result.youtubeVideoId}`,
+            youtubeVideoId: result.mode === 'youtube' ? result.youtubeVideoId : undefined,
+            driveFileUrl: result.driveFileUrl,
+            driveFileName: result.driveFileName,
+            fileSizeBytes: result.fileSizeBytes,
+            mimeType: result.mimeType,
+          });
+        }
         setStatusMessage(
           result.mode === 'youtube'
-            ? `Uploaded MP4 to YouTube (Video ID: ${result.youtubeVideoId}).`
+            ? result.driveFileName
+              ? `Saved "${result.driveFileName}" to Drive & uploaded to YouTube (ID: ${result.youtubeVideoId}).`
+              : `Uploaded MP4 to YouTube (Video ID: ${result.youtubeVideoId}).`
             : `Saved to Sandbox Preview queue (ID: ${result.youtubeVideoId}). Connect YouTube to upload live.`
         );
       }
     } catch (err) {
+      if (err instanceof DOMException && err.name === 'AbortError') return;
       const msg = err instanceof Error ? err.message : 'YouTube upload failed.';
+      if (hasYouTubeToken) failRenderModal(msg);
       setErrorMessage(msg);
       setPublishError(msg);
     } finally {
@@ -978,12 +1404,13 @@ export const ShortsStudioView: React.FC<ShortsStudioViewProps> = ({
     );
   };
 
-  // Clean chromeless YouTube embed URL (enablejsapi=1, controls=0, rel=0, iv_load_policy=3, loop=1 — overscan clips any title bar)
+  const ytOrigin = typeof window !== 'undefined' ? window.location.origin : '';
+  // Reliable YouTube embed URL with origin & enablejsapi=1 (no playlist stall on start offset)
   const youtubeEmbedUrl = `https://www.youtube.com/embed/${activeProject.youtubeVideoId}?start=${Math.floor(
     draft.startTime
-  )}&end=${Math.ceil(
-    draft.endTime
-  )}&autoplay=1&mute=1&enablejsapi=1&controls=0&rel=0&modestbranding=1&iv_load_policy=3&disablekb=1&fs=0&playsinline=1&loop=1&playlist=${activeProject.youtubeVideoId}`;
+  )}&autoplay=1&mute=1&enablejsapi=1&controls=${interactiveYtControls ? 1 : 0}&rel=0&modestbranding=1&iv_load_policy=3&playsinline=1${
+    ytOrigin ? `&origin=${encodeURIComponent(ytOrigin)}&widget_referrer=${encodeURIComponent(ytOrigin)}` : ''
+  }`;
 
   const handleSplitCutAtPlayhead = () => {
     const nextCuts = splitCutAtTime(activeCuts, activeCutState.sourceOffsetSec);
@@ -1092,6 +1519,32 @@ export const ShortsStudioView: React.FC<ShortsStudioViewProps> = ({
             </button>
           )}
 
+          {onOpenColabSettings && (
+            <button
+              type="button"
+              data-testid="studio-colab-gpu-btn"
+              onClick={onOpenColabSettings}
+              className={`h-9 px-3 rounded-lg border text-xs font-medium inline-flex items-center gap-1.5 transition-colors whitespace-nowrap cursor-pointer ${
+                colabStatus?.worker.online && preferColabGpu
+                  ? 'bg-emerald-950/45 border-emerald-700/60 text-emerald-200 hover:bg-emerald-950/65'
+                  : 'bg-zinc-950 border-zinc-800 hover:border-violet-500/60 text-zinc-300'
+              }`}
+            >
+              <Cpu
+                className={`w-3.5 h-3.5 ${
+                  colabStatus?.worker.online && preferColabGpu
+                    ? 'text-emerald-400'
+                    : 'text-violet-400'
+                }`}
+              />
+              <span>
+                {colabStatus?.worker.online && preferColabGpu
+                  ? `Colab GPU · ${colabStatus.worker.gpuName}`
+                  : 'Colab GPU Bridge'}
+              </span>
+            </button>
+          )}
+
           <button
             type="button"
             onClick={handleSaveDraft}
@@ -1171,10 +1624,30 @@ export const ShortsStudioView: React.FC<ShortsStudioViewProps> = ({
           <div className="w-full flex items-center justify-between gap-2 px-3 py-2 rounded-lg bg-zinc-950 border border-zinc-800/90 text-[11px]">
             <span className="text-zinc-300 truncate flex items-center gap-1.5">
               <span className={hasDirectMp4Source ? 'text-emerald-300' : 'text-amber-200'}>
-                {hasDirectMp4Source ? attached?.fileName + ' · Ready to render' : uploadedVideoUrl ? sourceIssue : 'Link preview only · Attach original'}
+                {hasDirectMp4Source
+                  ? `${attached?.fileName} · MP4 ready`
+                  : uploadedVideoUrl
+                    ? sourceIssue
+                    : 'Embed preview only · No MP4 yet'}
               </span>
             </span>
             <div className="flex items-center gap-1.5 shrink-0">
+              {isUsingYouTubeEmbed && (
+                <button
+                  type="button"
+                  onClick={() => {
+                    setInteractiveYtControls((prev) => !prev);
+                    setYtEmbedStalled(false);
+                  }}
+                  className={`px-2 py-1 rounded-md border text-[11px] font-medium whitespace-nowrap cursor-pointer transition-colors ${
+                    interactiveYtControls
+                      ? 'bg-emerald-600/25 border-emerald-500/50 text-emerald-200'
+                      : 'bg-zinc-900 border-zinc-700 hover:border-zinc-600 text-zinc-300'
+                  }`}
+                >
+                  {interactiveYtControls ? 'Exit YT Controls' : 'YT Controls'}
+                </button>
+              )}
               <button
                 type="button"
                 onClick={() => fileInputRef.current?.click()}
@@ -1230,13 +1703,58 @@ export const ShortsStudioView: React.FC<ShortsStudioViewProps> = ({
 
             // Edge-trim overscan physically pushes burned-in source titles/channel headers outside overflow-hidden clip
             const videoTrimScale = 1 + edgeTrim / 42;
-            const ytOverscanClass = 'absolute left-0 w-full h-[148%] -top-[24%] border-0 pointer-events-none';
-            const hasValidYtId = /^[a-zA-Z0-9_-]{11}$/.test(activeProject.youtubeVideoId || '');
-            const useChromelessEmbed =
-              previewSource === 'youtube' ||
-              (!uploadedVideoUrl && videoLoadState === 'fallback_embed' && hasValidYtId);
+            const ytPointerClass = interactiveYtControls ? 'pointer-events-auto' : 'pointer-events-none';
+            const ytOverscanClass = interactiveYtControls
+              ? 'absolute inset-0 w-full h-full border-0 pointer-events-auto'
+              : `absolute left-0 w-full h-[148%] -top-[24%] border-0 ${ytPointerClass}`;
+            const useChromelessEmbed = isUsingYouTubeEmbed;
             const showRealVideoElement =
               !useChromelessEmbed && (Boolean(activeVideoUrl) || videoLoadState === 'loading');
+
+            const handleYtIframeLoad = () => {
+              const frameWin = youtubeIframeRef.current?.contentWindow;
+              if (!frameWin) return;
+              try {
+                frameWin.postMessage(
+                  JSON.stringify({ event: 'listening', id: 1, channel: 'widget' }),
+                  '*'
+                );
+                frameWin.postMessage(
+                  JSON.stringify({ event: 'command', func: 'addEventListener', args: ['onReady'] }),
+                  '*'
+                );
+                frameWin.postMessage(
+                  JSON.stringify({ event: 'command', func: 'addEventListener', args: ['onStateChange'] }),
+                  '*'
+                );
+                frameWin.postMessage(
+                  JSON.stringify({ event: 'command', func: 'addEventListener', args: ['onError'] }),
+                  '*'
+                );
+              } catch {
+                // Ignore cross-origin handshake timing
+              }
+            };
+
+            const syncLoadedMetadata = () => {
+              const video = uploadedVideoRef.current;
+              if (!video || !uploadedVideoUrl || video.currentSrc !== uploadedVideoUrl) return;
+              const dur = Number.isFinite(video.duration) ? video.duration : 0;
+              if (dur > 0) {
+                setDecoded({ url: uploadedVideoUrl, duration: video.videoWidth > 0 ? dur : 0 });
+                const seekInfo = computePreviewSeekTarget({
+                  videoDuration: dur,
+                  clipStartTime: draft.startTime || 0,
+                  sourceOffsetSec: activeCutState.sourceOffsetSec,
+                });
+                if (Math.abs(video.currentTime - seekInfo.targetSec) > 0.5) {
+                  video.currentTime = seekInfo.targetSec;
+                }
+              }
+              if (isPlaying) {
+                void video.play().catch(() => setIsPlaying(false));
+              }
+            };
 
             const realVideoProps = {
               ref: uploadedVideoRef,
@@ -1246,16 +1764,19 @@ export const ShortsStudioView: React.FC<ShortsStudioViewProps> = ({
               loop: true,
               playsInline: true,
               preload: 'auto' as const,
-              onLoadedData: () => {
-                const video = uploadedVideoRef.current;
-                if (video && uploadedVideoUrl && video.currentSrc === uploadedVideoUrl) {
-                  setDecoded({ url: uploadedVideoUrl, duration: video.videoWidth ? video.duration : 0 });
-                }
-                if (isPlaying && uploadedVideoRef.current) {
-                  void uploadedVideoRef.current.play().catch(() => {});
+              onLoadedMetadata: syncLoadedMetadata,
+              onLoadedData: syncLoadedMetadata,
+              onCanPlay: () => {
+                setMp4PlaybackState((prev) => (prev === 'buffering' ? 'paused' : prev));
+                if (isPlaying && uploadedVideoRef.current?.paused) {
+                  void uploadedVideoRef.current.play().catch(() => setIsPlaying(false));
                 }
               },
+              onPlaying: () => setMp4PlaybackState('playing'),
+              onPause: () => setMp4PlaybackState('paused'),
+              onWaiting: () => setMp4PlaybackState('buffering'),
               onError: () => {
+                setMp4PlaybackState('error');
                 if (uploadedVideoUrl) setDecoded({ url: uploadedVideoUrl, duration: 0 });
               },
             };
@@ -1268,7 +1789,7 @@ export const ShortsStudioView: React.FC<ShortsStudioViewProps> = ({
                 className="relative w-full max-w-[310px] aspect-[9/16] rounded-[28px] border-[6px] border-zinc-800 bg-zinc-950 overflow-hidden shadow-2xl transition-colors"
               >
                 {useChromelessEmbed ? (
-                  /* Tier 2: Chromeless Overscanned YouTube Video — real video trimmed to startTime..endTime + 9:16 ratio crop with ZERO title bar */
+                  /* Tier 2: YouTube Embed Preview with proper JS API handshake & interactive fallback */
                   cropMode === 'smart-blur' ? (
                     <>
                       <div className="absolute inset-0 bg-gradient-to-b from-zinc-950 via-violet-950/35 to-zinc-950" />
@@ -1276,11 +1797,16 @@ export const ShortsStudioView: React.FC<ShortsStudioViewProps> = ({
                         <iframe
                           ref={youtubeIframeRef}
                           src={youtubeEmbedUrl}
+                          onLoad={handleYtIframeLoad}
                           title="Chromeless clip preview"
-                          style={{
-                            transform: `scale(${effectiveZoom})`,
-                            filter: lutFilter !== 'none' ? lutFilter : undefined,
-                          }}
+                          style={
+                            interactiveYtControls
+                              ? undefined
+                              : {
+                                  transform: `scale(${effectiveZoom})`,
+                                  filter: lutFilter !== 'none' ? lutFilter : undefined,
+                                }
+                          }
                           className={`${ytOverscanClass} transition-transform duration-150`}
                           allow="accelerometer; autoplay; clipboard-write; encrypted-media; gyroscope; picture-in-picture"
                         />
@@ -1292,11 +1818,16 @@ export const ShortsStudioView: React.FC<ShortsStudioViewProps> = ({
                         <iframe
                           ref={youtubeIframeRef}
                           src={youtubeEmbedUrl}
+                          onLoad={handleYtIframeLoad}
                           title="Chromeless split commentary preview"
-                          style={{
-                            transform: `scale(${effectiveZoom})`,
-                            filter: lutFilter !== 'none' ? lutFilter : undefined,
-                          }}
+                          style={
+                            interactiveYtControls
+                              ? undefined
+                              : {
+                                  transform: `scale(${effectiveZoom})`,
+                                  filter: lutFilter !== 'none' ? lutFilter : undefined,
+                                }
+                          }
                           className={`${ytOverscanClass} transition-transform duration-150`}
                           allow="accelerometer; autoplay; clipboard-write; encrypted-media; gyroscope; picture-in-picture"
                         />
@@ -1308,20 +1839,29 @@ export const ShortsStudioView: React.FC<ShortsStudioViewProps> = ({
                       <iframe
                         ref={youtubeIframeRef}
                         src={youtubeEmbedUrl}
+                        onLoad={handleYtIframeLoad}
                         title="Chromeless full-frame preview"
-                        style={{
-                          left: `${-108 + (50 - focalX) * 1.4}%`,
-                          top: `${-22 + (45 - focalY) * 0.25}%`,
-                          transform: `scale(${(effectiveZoom * (1 + edgeTrim / 100)).toFixed(3)})`,
-                          filter: lutFilter !== 'none' ? lutFilter : undefined,
-                        }}
-                        className="absolute w-[316%] h-[144%] border-0 pointer-events-none transition-all duration-200"
+                        style={
+                          interactiveYtControls
+                            ? undefined
+                            : {
+                                left: `${-108 + (50 - focalX) * 1.4}%`,
+                                top: `${-22 + (45 - focalY) * 0.25}%`,
+                                transform: `scale(${(effectiveZoom * (1 + edgeTrim / 100)).toFixed(3)})`,
+                                filter: lutFilter !== 'none' ? lutFilter : undefined,
+                              }
+                        }
+                        className={
+                          interactiveYtControls
+                            ? 'absolute inset-0 w-full h-full border-0 pointer-events-auto'
+                            : 'absolute w-[316%] h-[144%] border-0 pointer-events-none transition-all duration-200'
+                        }
                         allow="accelerometer; autoplay; clipboard-write; encrypted-media; gyroscope; picture-in-picture"
                       />
                     </div>
                   )
                 ) : showRealVideoElement ? (
-                  /* Tier 1: Direct Timestamp-Trimmed & 9:16 Intelligently Cropped MP4 Video (YouTube stream or Local MP4) */
+                  /* Tier 1: Direct Timestamp-Trimmed & 9:16 Intelligently Cropped MP4 Video */
                   <>
                     {activeVideoUrl && (
                       cropMode === 'smart-blur' ? (
@@ -1382,6 +1922,20 @@ export const ShortsStudioView: React.FC<ShortsStudioViewProps> = ({
                         </div>
                       </div>
                     )}
+
+                    {/* Recovery button if attached MP4 paused due to browser policy */}
+                    {videoLoadState === 'ready' && !isPlaying && (
+                      <button
+                        type="button"
+                        onClick={() => setIsPlaying(true)}
+                        aria-label="Resume video preview"
+                        className="absolute inset-0 z-10 flex items-center justify-center bg-black/25 hover:bg-black/35 transition-colors cursor-pointer"
+                      >
+                        <span className="w-12 h-12 rounded-full bg-violet-600/95 text-white flex items-center justify-center shadow-xl">
+                          <Play className="w-5 h-5 fill-current ml-0.5" />
+                        </span>
+                      </button>
+                    )}
                   </>
                 ) : (
                   <div className="absolute inset-0 bg-zinc-950 flex flex-col items-center justify-center p-6 text-center gap-3">
@@ -1400,6 +1954,46 @@ export const ShortsStudioView: React.FC<ShortsStudioViewProps> = ({
                       <Upload className="w-3.5 h-3.5" />
                       <span>Load MP4</span>
                     </button>
+                  </div>
+                )}
+
+                {/* Honest YouTube Embed recovery banner ONLY if blocked, errored, or stalled >3.5s */}
+                {useChromelessEmbed && !interactiveYtControls && (ytPlayerState === 'error' || ytEmbedStalled) && (
+                  <div
+                    data-testid="yt-embed-recovery"
+                    className="absolute inset-x-3 top-1/2 -translate-y-1/2 z-20 p-3.5 rounded-xl bg-zinc-950/92 border border-zinc-700/80 backdrop-blur-md text-center space-y-2.5 shadow-2xl"
+                  >
+                    <p className="text-xs font-bold text-white">
+                      {ytPlayerState === 'error'
+                        ? 'YouTube Embed Blocked'
+                        : 'YouTube Player Needs Click or Source MP4'}
+                    </p>
+                    <p className="text-[11px] text-zinc-300 leading-snug">
+                      {ytErrorMessage ||
+                        'Browser autoplay paused the embedded YouTube stream. Tap interactive controls to play inside YouTube, or load your MP4 for smooth offline frame-accurate preview.'}
+                    </p>
+                    <div className="flex flex-wrap items-center justify-center gap-2 pt-0.5">
+                      {ytPlayerState !== 'error' && (
+                        <button
+                          type="button"
+                          onClick={() => {
+                            setInteractiveYtControls(true);
+                            setYtEmbedStalled(false);
+                          }}
+                          className="h-7 px-2.5 rounded-md bg-zinc-800 hover:bg-zinc-700 text-white text-[11px] font-semibold cursor-pointer"
+                        >
+                          Use YT Controls
+                        </button>
+                      )}
+                      <button
+                        type="button"
+                        onClick={() => fileInputRef.current?.click()}
+                        className="h-7 px-2.5 rounded-md bg-violet-600 hover:bg-violet-500 text-white text-[11px] font-semibold inline-flex items-center gap-1 cursor-pointer"
+                      >
+                        <Upload className="w-3 h-3" />
+                        <span>Load Source MP4</span>
+                      </button>
+                    </div>
                   </div>
                 )}
 
@@ -1511,7 +2105,15 @@ export const ShortsStudioView: React.FC<ShortsStudioViewProps> = ({
               <button
                 type="button"
                 aria-label={isPlaying ? 'Pause clip preview' : 'Play clip preview'}
-                onClick={() => setIsPlaying((p) => !p)}
+                onClick={() => {
+                  setIsPlaying((p) => {
+                    const next = !p;
+                    if (next) {
+                      setYtEmbedStalled(false);
+                    }
+                    return next;
+                  });
+                }}
                 className="w-9 h-9 rounded-lg bg-violet-600 hover:bg-violet-500 text-white flex items-center justify-center shrink-0 transition-colors cursor-pointer"
               >
                 {isPlaying ? <Pause className="w-4 h-4" /> : <Play className="w-4 h-4 fill-current" />}
@@ -1534,13 +2136,21 @@ export const ShortsStudioView: React.FC<ShortsStudioViewProps> = ({
                   max={clipDuration}
                   step={0.1}
                   value={currentTime}
-                  onChange={(e) => setCurrentTime(Number(e.target.value))}
+                  onChange={(e) => seekPreviewToTimelineSec(Number(e.target.value))}
                   className="w-full accent-violet-500"
                 />
                 <div className="flex items-center justify-between text-[11px] font-mono text-zinc-400 tabular-nums">
                   <span>{formatSeconds(draft.startTime + currentTime)}</span>
                   <span>
-                    {formatSeconds(currentTime)} / {formatSeconds(clipDuration)}
+                    {isUsingYouTubeEmbed && ytPlayerState !== 'playing'
+                      ? ytPlayerState === 'buffering'
+                        ? 'Buffering YT...'
+                        : ytPlayerState === 'loading'
+                          ? 'Loading YT...'
+                          : ytPlayerState === 'error'
+                            ? 'YT Blocked'
+                            : 'YT Paused'
+                      : `${formatSeconds(currentTime)} / ${formatSeconds(clipDuration)}`}
                   </span>
                 </div>
               </div>
@@ -2578,9 +3188,22 @@ export const ShortsStudioView: React.FC<ShortsStudioViewProps> = ({
               <div className="flex items-center gap-2 min-w-0">
                 <Video className="w-3.5 h-3.5 shrink-0" />
                 <span className="leading-snug">
-                  {hasDirectMp4Source ? 'Source ready in this tab. Keep the tab open during export.' : sourceIssue}
+                  {hasDirectMp4Source
+                    ? mp4PlaybackState === 'playing'
+                      ? 'Source ready & playing in Studio. Keep tab open during export.'
+                      : 'Source ready in this tab. Keep the tab open during export.'
+                    : sourceIssue}
                 </span>
               </div>
+              {uploadedVideoUrl && videoLoadState === 'ready' && !hasDirectMp4Source && decoded?.duration && decoded.duration >= 5 && (
+                <button
+                  type="button"
+                  onClick={handleFitClipToAttachedVideo}
+                  className="h-7 px-2.5 rounded-md bg-violet-600 hover:bg-violet-500 text-white text-[11px] font-semibold whitespace-nowrap cursor-pointer shrink-0"
+                >
+                  Fit Clip to Video ({formatSeconds(decoded.duration)})
+                </button>
+              )}
             </div>
 
             <div className="flex flex-wrap gap-2.5">
@@ -2756,10 +3379,14 @@ export const ShortsStudioView: React.FC<ShortsStudioViewProps> = ({
                                 disabled={isBusy}
                                 onClick={async () => {
                                   setBusyDriveFileId(file.id);
+                                  if (lastStudioActionRef.current) {
+                                    pendingAutoResumeRef.current = lastStudioActionRef.current;
+                                  }
                                   try {
                                     await onLoadDriveVideoToStudio(file);
                                     setShowDrivePicker(false);
                                   } catch (err) {
+                                    pendingAutoResumeRef.current = null;
                                     setDrivePickerError(err instanceof Error ? err.message : 'Drive download failed.');
                                   } finally {
                                     setBusyDriveFileId(null);
@@ -2773,6 +3400,13 @@ export const ShortsStudioView: React.FC<ShortsStudioViewProps> = ({
                                 type="button"
                                 disabled={isBusy || isPublishing}
                                 onClick={async () => {
+                                  const uploadCtrl = startRenderModal('youtube-publish', draft.title);
+                                  pushRenderEvent({
+                                    phase: 'preparing',
+                                    phasePercent: 30,
+                                    stageLabel: `Downloading "${file.name}" from Google Drive…`,
+                                    detailText: 'Fetching rendered MP4 directly from your Google Drive.',
+                                  });
                                   setBusyDriveFileId(file.id);
                                   setIsPublishing(true);
                                   setPublishError(null);
@@ -2785,6 +3419,7 @@ export const ShortsStudioView: React.FC<ShortsStudioViewProps> = ({
                                         setPublishProgress(s);
                                         setStatusMessage(s);
                                       },
+                                      onProgressEvent: pushRenderEvent,
                                     });
                                     if (res) {
                                       setPublishResult({
@@ -2793,11 +3428,19 @@ export const ShortsStudioView: React.FC<ShortsStudioViewProps> = ({
                                         status: res.status,
                                         privacy: publishPrivacy,
                                       });
+                                      completeRenderModal({
+                                        stageLabel: 'Uploaded Drive MP4 to YouTube',
+                                        detailText: `Video ID: ${res.youtubeVideoId}`,
+                                        youtubeVideoId: res.mode === 'youtube' ? res.youtubeVideoId : undefined,
+                                      });
+                                    } else {
+                                      uploadCtrl.abort();
+                                      setRenderModalSnapshot(null);
                                     }
                                   } catch (err) {
-                                    setPublishError(
-                                      err instanceof Error ? err.message : 'Drive-to-YouTube upload failed.'
-                                    );
+                                    const msg = err instanceof Error ? err.message : 'Drive-to-YouTube upload failed.';
+                                    failRenderModal(msg);
+                                    setPublishError(msg);
                                   } finally {
                                     setPublishProgress(null);
                                     setBusyDriveFileId(null);
@@ -2836,18 +3479,46 @@ export const ShortsStudioView: React.FC<ShortsStudioViewProps> = ({
                   </button>
                 </div>
               ) : (
-                <div className="flex flex-wrap items-center justify-between gap-2 px-3 py-2.5 rounded-lg bg-emerald-950/30 border border-emerald-800/50 text-xs text-emerald-200">
-                  <span>
-                    Direct YouTube Upload Active · Channel:{' '}
-                    <strong className="text-white">{connectedChannelTitle || 'Connected Channel'}</strong>
-                  </span>
-                  <button
-                    type="button"
-                    onClick={() => void onConnectYouTube()}
-                    className="text-[11px] font-medium text-emerald-300 hover:text-white underline underline-offset-2 cursor-pointer"
-                  >
-                    Switch / Reconnect
-                  </button>
+                <div className="space-y-2">
+                  <div className="flex flex-wrap items-center justify-between gap-2 px-3 py-2.5 rounded-lg bg-emerald-950/30 border border-emerald-800/50 text-xs text-emerald-200">
+                    <span>
+                      Direct YouTube Upload Active · Channel:{' '}
+                      <strong className="text-white">{connectedChannelTitle || 'Connected Channel'}</strong>
+                    </span>
+                    <button
+                      type="button"
+                      onClick={() => void onConnectYouTube()}
+                      className="text-[11px] font-medium text-emerald-300 hover:text-white underline underline-offset-2 cursor-pointer"
+                    >
+                      Switch / Reconnect
+                    </button>
+                  </div>
+
+                  {driveAccessToken ? (
+                    <div
+                      data-testid="auto-drive-pipeline-badge"
+                      className="flex items-center gap-2 px-3 py-2 rounded-lg bg-violet-950/35 border border-violet-700/45 text-[11px] text-violet-200"
+                    >
+                      <CloudUpload className="w-3.5 h-3.5 text-violet-400 shrink-0" />
+                      <span>
+                        Automated Drive → YouTube Pipeline Active: Renders 9:16 MP4 → Saves to Google Drive → Uploads from Drive to YouTube automatically.
+                      </span>
+                    </div>
+                  ) : (
+                    <div className="flex flex-wrap items-center justify-between gap-2 px-3 py-2 rounded-lg bg-zinc-950 border border-zinc-800 text-[11px] text-zinc-300">
+                      <span>
+                        Connect Google Drive so Upload to YouTube auto-saves your 9:16 MP4 to Drive first, then uploads from Drive to YouTube.
+                      </span>
+                      <button
+                        type="button"
+                        onClick={() => void onConnectDrive()}
+                        className="h-7 px-2.5 rounded-md bg-emerald-600 hover:bg-emerald-500 text-white text-[11px] font-semibold inline-flex items-center gap-1.5 cursor-pointer shrink-0"
+                      >
+                        <FolderOpen className="w-3 h-3" />
+                        <span>Connect Drive</span>
+                      </button>
+                    </div>
+                  )}
                 </div>
               )}
 
@@ -2906,9 +3577,13 @@ export const ShortsStudioView: React.FC<ShortsStudioViewProps> = ({
                   )}
                   <span>
                     {isPublishing
-                      ? 'Uploading...'
+                      ? driveAccessToken
+                        ? 'Rendering → Drive → YouTube...'
+                        : 'Uploading...'
                       : hasYouTubeToken
-                        ? 'Upload MP4 to YouTube'
+                        ? driveAccessToken
+                          ? 'Save to Drive & Upload'
+                          : 'Upload MP4 to YouTube'
                         : 'Sandbox Preview'}
                   </span>
                 </button>
@@ -3072,6 +3747,32 @@ export const ShortsStudioView: React.FC<ShortsStudioViewProps> = ({
           </div>
         </div>
       </div>
+
+      {/* Detailed Animated Video Rendering Modal with ETA */}
+      <VideoRenderModal
+        snapshot={renderModalSnapshot}
+        onCancel={handleCancelActiveRender}
+        onClose={() => setRenderModalSnapshot(null)}
+        onAttachSourceFile={(file) => {
+          const objectUrl = URL.createObjectURL(file);
+          if (activeProject?.id) {
+            onAttachProjectSourceVideo?.(activeProject.id, objectUrl, file.name);
+          }
+          setPreviewSource('studio');
+          setRealVideoGate(null);
+          setPublishError(null);
+          setRenderModalSnapshot(null);
+          pendingAutoResumeRef.current = lastStudioActionRef.current || 'render';
+        }}
+        onPickDriveSource={() => {
+          setRenderModalSnapshot(null);
+          if (driveAccessToken) {
+            setShowDrivePicker(true);
+          } else {
+            void onConnectDrive();
+          }
+        }}
+      />
     </div>
   );
 };
