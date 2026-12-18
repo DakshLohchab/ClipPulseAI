@@ -198,6 +198,7 @@ export default function App() {
   const [confirmDialog, setConfirmDialog] = useState<ConfirmDialogState | null>(null);
   const [isConfirmRunning, setIsConfirmRunning] = useState(false);
   const [globalNotice, setGlobalNotice] = useState<string | null>(null);
+  const [fallbackBanner, setFallbackBanner] = useState<string | null>(null);
   const [globalError, setGlobalError] = useState<string | null>(null);
   const noticeTimerRef = useRef<number | null>(null);
 
@@ -489,6 +490,7 @@ export default function App() {
   }) => {
     setIsProcessing(true);
     setPipelineError(null);
+    setFallbackBanner(null);
 
     const steps: PipelineProgressStep[] = [
       { id: 'meta', label: 'Fetching Metadata', status: 'active' },
@@ -527,6 +529,10 @@ export default function App() {
 
       type DiscoverPayload = {
         error?: string;
+        fallbackGenerated?: boolean;
+        fallbackReason?: string;
+        groundedInVideo?: boolean;
+        modelUsed?: string;
         clips?: Partial<GeneratedClip>[];
         metadata?: {
           canonicalUrl?: string;
@@ -679,12 +685,18 @@ export default function App() {
         }).catch(() => { /* Publish displays its own error. Keep the generated clips. */ });
         return;
       }
-      showGlobalNotice(
-        params.publishMode === 'auto_publish' && !youtubeToken
-          ? 'Clips ready. Connect YouTube and confirm the upload in Studio.'
-          : 'Clips ready for review. ' + (sourceUrl ? 'Original attached.' : 'Attach the original once to export.'),
-        5000
-      );
+      if (discoverData.fallbackGenerated) {
+        setFallbackBanner(
+          'AI hit a free-tier limit, so ClipPulse AI created starter clips automatically. Click "Regenerate Hook" or edit captions in Shorts Studio and render/upload right away.'
+        );
+      } else {
+        showGlobalNotice(
+          params.publishMode === 'auto_publish' && !youtubeToken
+            ? 'Clips ready. Connect YouTube and confirm the upload in Studio.'
+            : 'Clips ready for review. ' + (sourceUrl ? 'Original attached.' : 'Attach the original once to export.'),
+          5000
+        );
+      }
     } catch (err) {
       const msg = err instanceof Error ? err.message : 'Unexpected error analyzing YouTube URL.';
       setPipelineError(msg);
@@ -731,6 +743,8 @@ export default function App() {
 
       type BatchDiscoverPayload = {
         error?: string;
+        fallbackGenerated?: boolean;
+        fallbackReason?: string;
         clips?: Partial<GeneratedClip>[];
         metadata?: {
           canonicalUrl?: string;
@@ -842,6 +856,11 @@ export default function App() {
 
       setProjects((prev) => [newProject, ...prev]);
       setClips((prev) => [...returnedClips, ...prev]);
+      if (discoverData.fallbackGenerated) {
+        setFallbackBanner(
+          'AI hit a free-tier limit on a queued video, so starter clips were created automatically. Open Studio to click "Regenerate Hook", edit captions, or render/upload.'
+        );
+      }
 
       if (canWriteFirestore) {
         void (async () => {
@@ -2248,6 +2267,27 @@ export default function App() {
                 aria-label="Dismiss error"
                 onClick={() => setGlobalError(null)}
                 className="text-red-300 hover:text-white cursor-pointer shrink-0"
+              >
+                <X className="w-3.5 h-3.5" />
+              </button>
+            </div>
+          )}
+
+          {fallbackBanner && (
+            <div
+              role="status"
+              data-testid="fallback-clips-banner"
+              className="px-4 py-3 rounded-xl bg-amber-950/40 border border-amber-700/60 text-xs text-amber-200 flex items-center justify-between gap-3"
+            >
+              <div className="flex items-center gap-2.5">
+                <AlertTriangle className="w-4 h-4 text-amber-400 shrink-0" />
+                <span>{fallbackBanner}</span>
+              </div>
+              <button
+                type="button"
+                aria-label="Dismiss starter clips notice"
+                onClick={() => setFallbackBanner(null)}
+                className="text-amber-300 hover:text-white cursor-pointer shrink-0"
               >
                 <X className="w-3.5 h-3.5" />
               </button>

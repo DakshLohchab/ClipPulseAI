@@ -32,6 +32,7 @@ import {
 } from '@google/genai';
 import {
   DISCOVER_SERVER_BUDGET_MS,
+  buildDeterministicFallbackClips,
   buildYouTubePublishPayload,
   computeBudgetedTimeoutMs,
   computeViralityScore,
@@ -232,23 +233,26 @@ async function fetchYouTubeMetadata(canonicalUrl: string, videoId: string) {
   let thumbnailUrl = `https://i.ytimg.com/vi/${videoId}/hqdefault.jpg`;
   let durationSeconds = 900;
 
-  try {
+  {
     const controller = new AbortController();
     const timer = setTimeout(() => controller.abort(), 6000);
-    const res = await fetch(oembedUrl, { signal: controller.signal });
-    clearTimeout(timer);
-    if (res.ok) {
-      const data = (await res.json()) as {
-        title?: string;
-        author_name?: string;
-        thumbnail_url?: string;
-      };
-      if (data.title) title = data.title;
-      if (data.author_name) channelName = data.author_name;
-      if (data.thumbnail_url) thumbnailUrl = data.thumbnail_url;
+    try {
+      const res = await fetch(oembedUrl, { signal: controller.signal });
+      if (res.ok) {
+        const data = (await res.json()) as {
+          title?: string;
+          author_name?: string;
+          thumbnail_url?: string;
+        };
+        if (data.title) title = data.title;
+        if (data.author_name) channelName = data.author_name;
+        if (data.thumbnail_url) thumbnailUrl = data.thumbnail_url;
+      }
+    } catch {
+      // Fallback to validated videoId defaults if oEmbed is unreachable in sandboxed network
+    } finally {
+      clearTimeout(timer);
     }
-  } catch {
-    // Fallback to validated videoId defaults if oEmbed is unreachable in sandboxed network
   }
 
   if (process.env.YOUTUBE_API_KEY) {
@@ -256,7 +260,7 @@ async function fetchYouTubeMetadata(canonicalUrl: string, videoId: string) {
       const ytUrl = `https://www.googleapis.com/youtube/v3/videos?part=contentDetails,snippet&id=${encodeURIComponent(
         videoId
       )}&key=${encodeURIComponent(process.env.YOUTUBE_API_KEY)}`;
-      const ytRes = await fetch(ytUrl);
+      const ytRes = await fetch(ytUrl, { signal: AbortSignal.timeout(6000) });
       if (ytRes.ok) {
         const ytData = (await ytRes.json()) as {
           items?: Array<{
@@ -285,14 +289,13 @@ async function fetchYouTubeMetadata(canonicalUrl: string, videoId: string) {
 
   // Also try extracting accurate lengthSeconds from YouTube watch page when YOUTUBE_API_KEY is unset
   if (!process.env.YOUTUBE_API_KEY) {
+    const watchController = new AbortController();
+    const watchTimer = setTimeout(() => watchController.abort(), 5000);
     try {
-      const watchController = new AbortController();
-      const watchTimer = setTimeout(() => watchController.abort(), 5000);
       const watchRes = await fetch(canonicalUrl, {
         signal: watchController.signal,
         headers: { 'User-Agent': 'Mozilla/5.0 (compatible; ClipPulseAI/1.0)' },
       });
-      clearTimeout(watchTimer);
       if (watchRes.ok) {
         const html = await watchRes.text();
         const lenMatch = html.match(/"lengthSeconds":"(\d+)"/);
@@ -302,6 +305,8 @@ async function fetchYouTubeMetadata(canonicalUrl: string, videoId: string) {
       }
     } catch {
       // Non-fatal fallback to default duration
+    } finally {
+      clearTimeout(watchTimer);
     }
   }
 
@@ -696,13 +701,7 @@ async function startServer() {
         clientAbort.abort(new DOMException('Client disconnected during clip discovery.', 'AbortError'));
       }
     };
-    const onReqClose = () => {
-      if (!res.writableEnded && (!req.complete || req.destroyed || res.destroyed || req.socket?.destroyed)) {
-        onDisconnect();
-      }
-    };
     res.on('close', onDisconnect);
-    req.on('close', onReqClose);
 
     try {
       const deadline = Date.now() + DISCOVER_SERVER_BUDGET_MS;
@@ -729,7 +728,7 @@ async function startServer() {
 
       const clipCount = Math.max(1, Math.min(10, Number(targetClipCount) || 3));
       const metadata = await fetchYouTubeMetadata(parsed.canonicalUrl, parsed.videoId);
-      if (clientAbort.signal.aborted) {
+      if (res.writableEnded || res.destroyed) {
         return;
       }
       const ai = getAiClient();
@@ -854,6 +853,8 @@ async function startServer() {
 
       let modelUsed = 'gemini-4-hydrogen';
       let groundedInVideo = false;
+      let fallbackGenerated = false;
+      let fallbackReason: string | undefined;
       let lastError: unknown = null;
       const unavailableModels = new Set<string>();
       const rawClips: Array<Record<string, unknown>> = [];
@@ -902,14 +903,21 @@ async function startServer() {
         } catch (err) {
           if (clientAbort.signal.aborted) break;
           lastError = err;
+          const classifiedErr = classifyGeminiError(err);
+          if (
+            classifiedErr.code === 'API_KEY_INVALID' ||
+            (classifiedErr.status === 403 && /api_key|api key|permission_denied/i.test(classifiedErr.message))
+          ) {
+            throw err;
+          }
           const lower = extractCleanErrorMessage(err).toLowerCase();
           const isModelNotFound = /\b404\b/.test(lower) || lower.includes('not_found');
           if (isModelNotFound) {
             unavailableModels.add(attempt.model);
             continue;
           }
-          if (!isRetryableGeminiError(err)) {
-            throw err;
+          if (!attempt.isVideoGrounded && !isRetryableGeminiError(err)) {
+            break;
           }
         }
       }
@@ -983,27 +991,44 @@ async function startServer() {
         }
       }
 
-      if (clientAbort.signal.aborted) {
-        if (!res.headersSent && !res.writableEnded) {
-          return res.status(499).end();
-        }
+      if (res.writableEnded || res.destroyed) {
         return;
       }
 
       if (rawClips.length === 0) {
-        if (lastError) {
-          const classified = classifyGeminiError(lastError);
-          if (classified.status === 503 || classified.status === 429 || classified.status === 403) {
-            return res.status(classified.status).json({
-              error: classified.message,
-              code: classified.code,
-            });
-          }
+        const classified = lastError
+          ? classifyGeminiError(lastError)
+          : {
+              status: 503,
+              code: 'EMPTY_CLIPS_RESPONSE',
+              message: 'AI clip discovery hit a temporary limit.',
+            };
+        if (
+          classified.status === 403 ||
+          classified.code === 'API_KEY_INVALID' ||
+          /api_key_invalid|permission_denied|api key/i.test(classified.message)
+        ) {
+          return res.status(classified.status === 403 ? 403 : 400).json({
+            error: classified.message,
+            code: classified.code,
+          });
         }
-        return res.status(502).json({
-          error: 'AI completed without returning clip segments. Please try Generate Shorts again.',
-          code: 'EMPTY_CLIPS_RESPONSE',
-        });
+
+        rawClips.push(
+          ...buildDeterministicFallbackClips({
+            clipCount,
+            title: metadata.title,
+            channelName: metadata.channelName,
+            safeTotalDur,
+            minDur,
+            maxDur,
+            nicheTone,
+          })
+        );
+        modelUsed = 'deterministic-fallback';
+        groundedInVideo = false;
+        fallbackGenerated = true;
+        fallbackReason = classified.message;
       }
 
       const now = new Date().toISOString();
@@ -1108,24 +1133,25 @@ async function startServer() {
         };
       });
 
+      if (res.writableEnded || res.destroyed) {
+        return;
+      }
       return res.json({
         metadata,
         modelUsed,
         groundedInVideo,
+        fallbackGenerated,
+        ...(fallbackReason ? { fallbackReason } : {}),
         clips,
       });
     } catch (err) {
-      if (clientAbort.signal.aborted) {
-        if (!res.headersSent && !res.writableEnded) {
-          return res.status(499).end();
-        }
+      if (res.writableEnded || res.destroyed) {
         return;
       }
       const classified = classifyGeminiError(err);
       return res.status(classified.status).json({ error: classified.message, code: classified.code });
     } finally {
       res.off('close', onDisconnect);
-      req.off('close', onReqClose);
     }
   });
 

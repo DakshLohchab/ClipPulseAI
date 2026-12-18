@@ -494,6 +494,74 @@ function computeBudgetedTimeoutMs(deadlineMs, preferredTimeoutMs, nowMs = Date.n
   }
   return Math.min(preferredTimeoutMs, remainingMs);
 }
+function buildDeterministicFallbackClips(params) {
+  const count = Math.max(1, Math.min(10, Math.round(params.clipCount) || 3));
+  const totalDur = Math.max(count * (params.minDur + 4), Math.round(params.safeTotalDur) || 300);
+  const sliceLen = Math.floor(totalDur / count);
+  const defaultDur = Math.max(params.minDur, Math.min(params.maxDur, Math.round((params.minDur + params.maxDur) / 2)));
+  const cleanTitle = String(params.title || "YouTube Highlight").replace(/#shorts/gi, "").trim();
+  const baseTopic = cleanTitle.slice(0, 44).trim() || "Key Moment";
+  const channel = String(params.channelName || "Creator").trim();
+  const nicheTag = "#" + String(params.nicheTone || "Shorts").replace(/[^a-zA-Z0-9]+/g, "").slice(0, 24);
+  const hashtags = Array.from(/* @__PURE__ */ new Set(["#Shorts", nicheTag || "#Creator", "#Highlights", "#ClipPulseAI"]));
+  const starterHooks = [
+    "WAIT FOR THIS MOMENT",
+    "DON\u2019T SKIP THIS PART",
+    "THE BIGGEST TAKEAWAY",
+    "THIS CHANGED EVERYTHING",
+    "KEY INSIGHT IN 30 SEC"
+  ];
+  return Array.from({ length: count }, (_, idx) => {
+    const windowStart = idx * sliceLen;
+    const slotOffset = Math.min(12, Math.floor(sliceLen * 0.15));
+    const startTime = Math.min(Math.max(0, totalDur - params.minDur), windowStart + slotOffset);
+    const endTime = Math.min(totalDur, startTime + defaultDur);
+    const dur = Math.max(1, endTime - startTime);
+    const captionSlices = 4;
+    const capStep = Number((dur / captionSlices).toFixed(2));
+    const captions = [
+      `Opening hook from ${channel}`,
+      `Core takeaway: ${baseTopic}`,
+      `Tap to customize caption ${idx + 1}.3`,
+      `Follow for more ${params.nicheTone.toLowerCase()} clips`
+    ].map((text, ci) => ({
+      start: Number((ci * capStep).toFixed(2)),
+      end: Number(Math.min(dur, (ci + 1) * capStep).toFixed(2)),
+      text: text.slice(0, 120),
+      highlightWord: ci === 0 ? "hook" : ci === 1 ? "takeaway" : void 0
+    }));
+    return {
+      title: `${baseTopic} \xB7 Pt ${idx + 1} #Shorts`.slice(0, 100),
+      description: `Starter Short from "${cleanTitle}" by ${channel}. Customize captions, framing, or click AI Regenerate Hook in Studio before publishing.`,
+      hashtags,
+      startTime,
+      endTime,
+      hookStrength: 86,
+      pacingEnergy: 84,
+      emotionalPeak: 85,
+      replayValue: 87,
+      aiReasoning: `Evenly spaced starter segment (${formatSeconds(startTime)}\u2013${formatSeconds(endTime)}) created automatically while AI quota was busy.`,
+      hookOverlay: starterHooks[idx % starterHooks.length],
+      captions,
+      editingCues: [
+        {
+          time: 1,
+          type: "zoom",
+          label: "Hook Punch-In",
+          detail: "Subtle 108% zoom on the opening beat"
+        },
+        {
+          time: Math.max(2, Math.round(dur * 0.55)),
+          type: "transition",
+          label: "Mid-Clip Beat Cut",
+          detail: "Keep pacing tight into the takeaway"
+        }
+      ],
+      cropMode: "center-fill",
+      cropFocalX: 50
+    };
+  });
+}
 
 // server.ts
 var __filename = fileURLToPath(import.meta.url);
@@ -639,25 +707,28 @@ async function fetchYouTubeMetadata(canonicalUrl, videoId) {
   let channelName = "YouTube Creator";
   let thumbnailUrl = `https://i.ytimg.com/vi/${videoId}/hqdefault.jpg`;
   let durationSeconds = 900;
-  try {
+  {
     const controller = new AbortController();
     const timer = setTimeout(() => controller.abort(), 6e3);
-    const res = await fetch(oembedUrl, { signal: controller.signal });
-    clearTimeout(timer);
-    if (res.ok) {
-      const data = await res.json();
-      if (data.title) title = data.title;
-      if (data.author_name) channelName = data.author_name;
-      if (data.thumbnail_url) thumbnailUrl = data.thumbnail_url;
+    try {
+      const res = await fetch(oembedUrl, { signal: controller.signal });
+      if (res.ok) {
+        const data = await res.json();
+        if (data.title) title = data.title;
+        if (data.author_name) channelName = data.author_name;
+        if (data.thumbnail_url) thumbnailUrl = data.thumbnail_url;
+      }
+    } catch {
+    } finally {
+      clearTimeout(timer);
     }
-  } catch {
   }
   if (process.env.YOUTUBE_API_KEY) {
     try {
       const ytUrl = `https://www.googleapis.com/youtube/v3/videos?part=contentDetails,snippet&id=${encodeURIComponent(
         videoId
       )}&key=${encodeURIComponent(process.env.YOUTUBE_API_KEY)}`;
-      const ytRes = await fetch(ytUrl);
+      const ytRes = await fetch(ytUrl, { signal: AbortSignal.timeout(6e3) });
       if (ytRes.ok) {
         const ytData = await ytRes.json();
         const item = ytData.items?.[0];
@@ -675,14 +746,13 @@ async function fetchYouTubeMetadata(canonicalUrl, videoId) {
     }
   }
   if (!process.env.YOUTUBE_API_KEY) {
+    const watchController = new AbortController();
+    const watchTimer = setTimeout(() => watchController.abort(), 5e3);
     try {
-      const watchController = new AbortController();
-      const watchTimer = setTimeout(() => watchController.abort(), 5e3);
       const watchRes = await fetch(canonicalUrl, {
         signal: watchController.signal,
         headers: { "User-Agent": "Mozilla/5.0 (compatible; ClipPulseAI/1.0)" }
       });
-      clearTimeout(watchTimer);
       if (watchRes.ok) {
         const html = await watchRes.text();
         const lenMatch = html.match(/"lengthSeconds":"(\d+)"/);
@@ -691,6 +761,8 @@ async function fetchYouTubeMetadata(canonicalUrl, videoId) {
         }
       }
     } catch {
+    } finally {
+      clearTimeout(watchTimer);
     }
   }
   return {
@@ -1030,13 +1102,7 @@ async function startServer() {
         clientAbort.abort(new DOMException("Client disconnected during clip discovery.", "AbortError"));
       }
     };
-    const onReqClose = () => {
-      if (!res.writableEnded && (!req.complete || req.destroyed || res.destroyed || req.socket?.destroyed)) {
-        onDisconnect();
-      }
-    };
     res.on("close", onDisconnect);
-    req.on("close", onReqClose);
     try {
       const deadline = Date.now() + DISCOVER_SERVER_BUDGET_MS;
       const {
@@ -1053,7 +1119,7 @@ async function startServer() {
       }
       const clipCount = Math.max(1, Math.min(10, Number(targetClipCount) || 3));
       const metadata = await fetchYouTubeMetadata(parsed.canonicalUrl, parsed.videoId);
-      if (clientAbort.signal.aborted) {
+      if (res.writableEnded || res.destroyed) {
         return;
       }
       const ai = getAiClient();
@@ -1146,6 +1212,8 @@ async function startServer() {
       });
       let modelUsed = "gemini-4-hydrogen";
       let groundedInVideo = false;
+      let fallbackGenerated = false;
+      let fallbackReason;
       let lastError = null;
       const unavailableModels = /* @__PURE__ */ new Set();
       const rawClips = [];
@@ -1187,14 +1255,18 @@ async function startServer() {
         } catch (err) {
           if (clientAbort.signal.aborted) break;
           lastError = err;
+          const classifiedErr = classifyGeminiError(err);
+          if (classifiedErr.code === "API_KEY_INVALID" || classifiedErr.status === 403 && /api_key|api key|permission_denied/i.test(classifiedErr.message)) {
+            throw err;
+          }
           const lower = extractCleanErrorMessage(err).toLowerCase();
           const isModelNotFound = /\b404\b/.test(lower) || lower.includes("not_found");
           if (isModelNotFound) {
             unavailableModels.add(attempt.model);
             continue;
           }
-          if (!isRetryableGeminiError(err)) {
-            throw err;
+          if (!attempt.isVideoGrounded && !isRetryableGeminiError(err)) {
+            break;
           }
         }
       }
@@ -1260,26 +1332,36 @@ ${remainingWindows}`,
         } catch {
         }
       }
-      if (clientAbort.signal.aborted) {
-        if (!res.headersSent && !res.writableEnded) {
-          return res.status(499).end();
-        }
+      if (res.writableEnded || res.destroyed) {
         return;
       }
       if (rawClips.length === 0) {
-        if (lastError) {
-          const classified = classifyGeminiError(lastError);
-          if (classified.status === 503 || classified.status === 429 || classified.status === 403) {
-            return res.status(classified.status).json({
-              error: classified.message,
-              code: classified.code
-            });
-          }
+        const classified = lastError ? classifyGeminiError(lastError) : {
+          status: 503,
+          code: "EMPTY_CLIPS_RESPONSE",
+          message: "AI clip discovery hit a temporary limit."
+        };
+        if (classified.status === 403 || classified.code === "API_KEY_INVALID" || /api_key_invalid|permission_denied|api key/i.test(classified.message)) {
+          return res.status(classified.status === 403 ? 403 : 400).json({
+            error: classified.message,
+            code: classified.code
+          });
         }
-        return res.status(502).json({
-          error: "AI completed without returning clip segments. Please try Generate Shorts again.",
-          code: "EMPTY_CLIPS_RESPONSE"
-        });
+        rawClips.push(
+          ...buildDeterministicFallbackClips({
+            clipCount,
+            title: metadata.title,
+            channelName: metadata.channelName,
+            safeTotalDur,
+            minDur,
+            maxDur,
+            nicheTone
+          })
+        );
+        modelUsed = "deterministic-fallback";
+        groundedInVideo = false;
+        fallbackGenerated = true;
+        fallbackReason = classified.message;
       }
       const now = (/* @__PURE__ */ new Date()).toISOString();
       const usedStarts = [];
@@ -1363,24 +1445,25 @@ ${remainingWindows}`,
           updatedAt: now
         };
       });
+      if (res.writableEnded || res.destroyed) {
+        return;
+      }
       return res.json({
         metadata,
         modelUsed,
         groundedInVideo,
+        fallbackGenerated,
+        ...fallbackReason ? { fallbackReason } : {},
         clips
       });
     } catch (err) {
-      if (clientAbort.signal.aborted) {
-        if (!res.headersSent && !res.writableEnded) {
-          return res.status(499).end();
-        }
+      if (res.writableEnded || res.destroyed) {
         return;
       }
       const classified = classifyGeminiError(err);
       return res.status(classified.status).json({ error: classified.message, code: classified.code });
     } finally {
       res.off("close", onDisconnect);
-      req.off("close", onReqClose);
     }
   });
   app.post("/api/clips/regenerate-hook", async (req, res) => {

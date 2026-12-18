@@ -591,3 +591,29 @@ test('shouldRetryFastTransientDiscover retries only fast transient failures once
     false
   );
 });
+
+test('buildDeterministicFallbackClips produces non-overlapping distributed starter clips', async () => {
+  const { buildDeterministicFallbackClips } = await import('./studioLogic');
+  const clips = buildDeterministicFallbackClips({
+    clipCount: 3,
+    title: 'How We Built a 10M View Engine #Shorts',
+    channelName: 'Signal Studio',
+    safeTotalDur: 600,
+    minDur: 30,
+    maxDur: 45,
+    nicheTone: 'Podcast',
+  });
+
+  assert.equal(clips.length, 3);
+  for (let i = 0; i < clips.length; i++) {
+    const clip = clips[i];
+    const start = Number(clip.startTime);
+    const end = Number(clip.endTime);
+    assert.equal(end > start, true);
+    assert.equal(Array.isArray(clip.captions) && clip.captions.length >= 4, true);
+    assert.equal(String(clip.title).includes('#Shorts'), true);
+    if (i > 0) {
+      assert.equal(start >= Number(clips[i - 1].endTime), true);
+    }
+  }
+});

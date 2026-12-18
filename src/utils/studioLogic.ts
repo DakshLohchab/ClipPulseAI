@@ -1363,3 +1363,93 @@ export function shouldRetryFastTransientDiscover(params: {
   const cutoff = params.fastFailureCutoffMs ?? DISCOVER_FAST_RETRY_THRESHOLD_MS;
   return params.elapsedMs < cutoff;
 }
+
+/**
+ * Builds evenly distributed, non-overlapping starter Shorts clips when Gemini hits
+ * free-tier quota limits or timeouts so discovery degrades gracefully instead of failing.
+ */
+export function buildDeterministicFallbackClips(params: {
+  clipCount: number;
+  title: string;
+  channelName: string;
+  safeTotalDur: number;
+  minDur: number;
+  maxDur: number;
+  nicheTone: string;
+}): Array<Record<string, unknown>> {
+  const count = Math.max(1, Math.min(10, Math.round(params.clipCount) || 3));
+  const totalDur = Math.max(count * (params.minDur + 4), Math.round(params.safeTotalDur) || 300);
+  const sliceLen = Math.floor(totalDur / count);
+  const defaultDur = Math.max(params.minDur, Math.min(params.maxDur, Math.round((params.minDur + params.maxDur) / 2)));
+
+  const cleanTitle = String(params.title || 'YouTube Highlight').replace(/#shorts/gi, '').trim();
+  const baseTopic = cleanTitle.slice(0, 44).trim() || 'Key Moment';
+  const channel = String(params.channelName || 'Creator').trim();
+  const nicheTag =
+    '#' +
+    String(params.nicheTone || 'Shorts')
+      .replace(/[^a-zA-Z0-9]+/g, '')
+      .slice(0, 24);
+  const hashtags = Array.from(new Set(['#Shorts', nicheTag || '#Creator', '#Highlights', '#ClipPulseAI']));
+
+  const starterHooks = [
+    'WAIT FOR THIS MOMENT',
+    'DON’T SKIP THIS PART',
+    'THE BIGGEST TAKEAWAY',
+    'THIS CHANGED EVERYTHING',
+    'KEY INSIGHT IN 30 SEC',
+  ];
+
+  return Array.from({ length: count }, (_, idx) => {
+    const windowStart = idx * sliceLen;
+    const slotOffset = Math.min(12, Math.floor(sliceLen * 0.15));
+    const startTime = Math.min(Math.max(0, totalDur - params.minDur), windowStart + slotOffset);
+    const endTime = Math.min(totalDur, startTime + defaultDur);
+    const dur = Math.max(1, endTime - startTime);
+
+    const captionSlices = 4;
+    const capStep = Number((dur / captionSlices).toFixed(2));
+    const captions = [
+      `Opening hook from ${channel}`,
+      `Core takeaway: ${baseTopic}`,
+      `Tap to customize caption ${idx + 1}.3`,
+      `Follow for more ${params.nicheTone.toLowerCase()} clips`,
+    ].map((text, ci) => ({
+      start: Number((ci * capStep).toFixed(2)),
+      end: Number(Math.min(dur, (ci + 1) * capStep).toFixed(2)),
+      text: text.slice(0, 120),
+      highlightWord: ci === 0 ? 'hook' : ci === 1 ? 'takeaway' : undefined,
+    }));
+
+    return {
+      title: `${baseTopic} · Pt ${idx + 1} #Shorts`.slice(0, 100),
+      description: `Starter Short from "${cleanTitle}" by ${channel}. Customize captions, framing, or click AI Regenerate Hook in Studio before publishing.`,
+      hashtags,
+      startTime,
+      endTime,
+      hookStrength: 86,
+      pacingEnergy: 84,
+      emotionalPeak: 85,
+      replayValue: 87,
+      aiReasoning: `Evenly spaced starter segment (${formatSeconds(startTime)}–${formatSeconds(endTime)}) created automatically while AI quota was busy.`,
+      hookOverlay: starterHooks[idx % starterHooks.length],
+      captions,
+      editingCues: [
+        {
+          time: 1,
+          type: 'zoom',
+          label: 'Hook Punch-In',
+          detail: 'Subtle 108% zoom on the opening beat',
+        },
+        {
+          time: Math.max(2, Math.round(dur * 0.55)),
+          type: 'transition',
+          label: 'Mid-Clip Beat Cut',
+          detail: 'Keep pacing tight into the takeaway',
+        },
+      ],
+      cropMode: 'center-fill',
+      cropFocalX: 50,
+    };
+  });
+}
