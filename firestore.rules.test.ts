@@ -23,10 +23,11 @@ test('firestore.rules enforces Eight Pillars and Dirty Dozen invariants', () => 
   assert.match(rules, /function ownsParentProject\(projectId\)/);
   assert.match(rules, /get\(\/databases\/\$\(database\)\/documents\/projects\/\$\(projectId\)\)\.data\.ownerId == request\.auth\.uid/);
 
-  // Pillar 5: Bounded array checks
+  // Pillar 5: Bounded array and map checks
   assert.match(rules, /data\.hashtags\.size\(\) <= 15/);
   assert.match(rules, /data\.captions\.size\(\) <= 120/);
   assert.match(rules, /data\.editingCues\.size\(\) <= 20/);
+  assert.match(rules, /data\.studioPrefs is map && data\.studioPrefs\.size\(\) <= 24/);
 
   // Pillar 6: PII isolation (users collection denies list)
   assert.match(rules, /allow list: if false;/);

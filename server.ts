@@ -9,7 +9,6 @@ import os from 'os';
 import { spawn } from 'child_process';
 import { fileURLToPath } from 'url';
 import { WebSocketServer, WebSocket } from 'ws';
-import { createServer as createViteServer } from 'vite';
 import {
   COLAB_WORKER_TTL_MS,
   MAX_COLAB_RELAY_BYTES,
@@ -159,13 +158,23 @@ function classifyGeminiError(err: unknown): { status: number; message: string; c
   };
 }
 
-async function withTimeout<T>(promise: Promise<T>, ms: number, label: string): Promise<T> {
+async function withTimeout<T>(
+  fn: ((signal: AbortSignal) => Promise<T>) | Promise<T>,
+  ms: number,
+  label: string
+): Promise<T> {
+  const controller = new AbortController();
   let timer: ReturnType<typeof setTimeout> | undefined;
   try {
+    const work = typeof fn === 'function' ? fn(controller.signal) : fn;
     return await Promise.race([
-      promise,
+      work,
       new Promise<never>((_, reject) => {
-        timer = setTimeout(() => reject(new Error(`${label} timed out after ${Math.round(ms / 1000)}s.`)), ms);
+        timer = setTimeout(() => {
+          const timeoutErr = new Error(`${label} timed out after ${Math.round(ms / 1000)}s.`);
+          controller.abort(timeoutErr);
+          reject(timeoutErr);
+        }, ms);
       }),
     ]);
   } finally {
@@ -176,20 +185,20 @@ async function withTimeout<T>(promise: Promise<T>, ms: number, label: string): P
 function isRetryableGeminiError(err: unknown): boolean {
   const lower = extractCleanErrorMessage(err).toLowerCase();
   return (
-    lower.includes('503') ||
-    lower.includes('429') ||
+    /\b(429|500|503|504)\b/.test(lower) ||
     lower.includes('resource_exhausted') ||
-    lower.includes('quota') ||
     lower.includes('unavailable') ||
+    lower.includes('deadline_exceeded') ||
     lower.includes('high demand') ||
     lower.includes('overloaded') ||
     lower.includes('timed out') ||
-    lower.includes('deadline') ||
-    lower.includes('file') ||
-    lower.includes('uri') ||
-    lower.includes('invalid_argument') ||
-    lower.includes('cannot') ||
-    lower.includes('internal')
+    lower.includes('timeout') ||
+    lower.includes('econnreset') ||
+    lower.includes('etimedout') ||
+    lower.includes('econnrefused') ||
+    lower.includes('enotfound') ||
+    lower.includes('fetch failed') ||
+    lower.includes('network')
   );
 }
 
@@ -547,13 +556,15 @@ async function startServer() {
     }
     const rawAccessToken = token.slice('Bearer '.length).trim();
     try {
-      // Check granted OAuth scopes first (non-blocking 5s timeout)
+      // Check granted OAuth scopes first via POST form body (never put tokens in query string)
       let hasUploadScope: boolean | null = null;
       try {
-        const tiRes = await fetch(
-          `https://oauth2.googleapis.com/tokeninfo?access_token=${encodeURIComponent(rawAccessToken)}`,
-          { signal: AbortSignal.timeout(5000) }
-        );
+        const tiRes = await fetch('https://oauth2.googleapis.com/tokeninfo', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
+          body: new URLSearchParams({ access_token: rawAccessToken }).toString(),
+          signal: AbortSignal.timeout(5000),
+        });
         if (tiRes.ok) {
           const tiJson = (await tiRes.json().catch(() => ({}))) as { scope?: string };
           hasUploadScope = hasYouTubeUploadScope(tiJson.scope);
@@ -773,16 +784,18 @@ async function startServer() {
         config: typeof hydrogenSchemaConfig | typeof liteSchemaConfig | typeof lightweightJsonConfig;
         timeoutMs: number;
         delayBeforeMs?: number;
+        isVideoGrounded: boolean;
       }> = [
-        { model: 'gemini-4-hydrogen', contents: multimodalContents, config: hydrogenSchemaConfig, timeoutMs: 10000 },
-        { model: 'gemini-4-hydrogen', contents: promptText, config: hydrogenSchemaConfig, timeoutMs: 10000 },
-        { model: 'gemini-3.5-flash-lite', contents: promptText, config: liteSchemaConfig, timeoutMs: 20000 },
-        { model: 'gemini-3.5-flash-lite', contents: promptText, config: lightweightJsonConfig, timeoutMs: 20000, delayBeforeMs: 1000 },
-        { model: 'gemini-3.5-flash-lite', contents: compactPromptText, config: liteSchemaConfig, timeoutMs: 22000, delayBeforeMs: 1800 },
-        { model: 'gemini-3.5-flash-lite', contents: compactPromptText, config: lightweightJsonConfig, timeoutMs: 22000, delayBeforeMs: 2200 },
+        { model: 'gemini-4-hydrogen', contents: multimodalContents, config: hydrogenSchemaConfig, timeoutMs: 75000, isVideoGrounded: true },
+        { model: 'gemini-4-hydrogen', contents: promptText, config: hydrogenSchemaConfig, timeoutMs: 45000, isVideoGrounded: false },
+        { model: 'gemini-3.5-flash-lite', contents: promptText, config: liteSchemaConfig, timeoutMs: 25000, isVideoGrounded: false },
+        { model: 'gemini-3.5-flash-lite', contents: promptText, config: lightweightJsonConfig, timeoutMs: 25000, delayBeforeMs: 1000, isVideoGrounded: false },
+        { model: 'gemini-3.5-flash-lite', contents: compactPromptText, config: liteSchemaConfig, timeoutMs: 25000, delayBeforeMs: 1800, isVideoGrounded: false },
+        { model: 'gemini-3.5-flash-lite', contents: compactPromptText, config: lightweightJsonConfig, timeoutMs: 25000, delayBeforeMs: 2200, isVideoGrounded: false },
       ];
 
       let modelUsed = 'gemini-4-hydrogen';
+      let groundedInVideo = false;
       let lastError: unknown = null;
       const unavailableModels = new Set<string>();
       const rawClips: Array<Record<string, unknown>> = [];
@@ -794,11 +807,12 @@ async function startServer() {
         }
         try {
           const candidateRes = await withTimeout(
-            ai.models.generateContent({
-              model: attempt.model,
-              contents: attempt.contents,
-              config: attempt.config,
-            }),
+            (abortSignal) =>
+              ai.models.generateContent({
+                model: attempt.model,
+                contents: attempt.contents,
+                config: { ...attempt.config, abortSignal },
+              }),
             attempt.timeoutMs,
             `Clip discovery (${attempt.model})`
           );
@@ -806,6 +820,7 @@ async function startServer() {
           if (extracted.length > 0) {
             rawClips.push(...extracted);
             modelUsed = attempt.model;
+            groundedInVideo = attempt.isVideoGrounded;
             break;
           }
           // Model returned empty or unparseable output — continue to next fallback attempt
@@ -814,20 +829,14 @@ async function startServer() {
           );
         } catch (err) {
           lastError = err;
+          const lower = extractCleanErrorMessage(err).toLowerCase();
+          const isModelNotFound = /\b404\b/.test(lower) || lower.includes('not_found');
+          if (isModelNotFound) {
+            unavailableModels.add(attempt.model);
+            continue;
+          }
           if (!isRetryableGeminiError(err)) {
             throw err;
-          }
-          const lower = extractCleanErrorMessage(err).toLowerCase();
-          const isCapacitySpike =
-            lower.includes('503') ||
-            lower.includes('429') ||
-            lower.includes('unavailable') ||
-            lower.includes('high demand') ||
-            lower.includes('overloaded') ||
-            lower.includes('quota') ||
-            lower.includes('timed out');
-          if (isCapacitySpike && attempt.model === 'gemini-4-hydrogen') {
-            unavailableModels.add(attempt.model);
           }
         }
       }
@@ -843,31 +852,51 @@ async function startServer() {
           return `Clip ${slot + 1}: inside ${wStart}s–${wEnd}s`;
         }).join('\n');
 
-        try {
-          const topUpRes = await withTimeout(
-            ai.models.generateContent({
-              model: 'gemini-3.5-flash-lite',
-              contents: [
-                `Generate EXACTLY ${missing} MORE distinct YouTube Shorts clips for "${metadata.title}" by "${metadata.channelName}".`,
-                `Do NOT repeat these existing clip topics: ${usedTitles.join(' | ')}`,
-                `Target Duration: ${targetDurationRange} (${minDur}s–${maxDur}s). Niche/Tone: ${nicheTone}.`,
-                `Assign timestamps inside these remaining windows:\n${remainingWindows}`,
-                `Keep each clip concise with 4 captions and 2 editing cues.`,
-              ].join('\n'),
-              config: {
-                systemInstruction: `Return strictly valid JSON matching the schema with "clips" containing EXACTLY ${missing} distinct clips.`,
-                thinkingConfig: { thinkingLevel: ThinkingLevel.MINIMAL },
-                responseMimeType: 'application/json',
-                responseSchema: buildClipSchema(missing),
+        const topUpPrompt = [
+          `Generate EXACTLY ${missing} MORE distinct YouTube Shorts clips for "${metadata.title}" by "${metadata.channelName}".`,
+          `Do NOT repeat these existing clip topics: ${usedTitles.join(' | ')}`,
+          `Target Duration: ${targetDurationRange} (${minDur}s–${maxDur}s). Niche/Tone: ${nicheTone}.`,
+          `Assign timestamps inside these remaining windows:\n${remainingWindows}`,
+          `Keep each clip concise with 4 captions and 2 editing cues.`,
+        ].join('\n');
+
+        const topUpContents = [
+          {
+            role: 'user',
+            parts: [
+              {
+                fileData: {
+                  fileUri: parsed.canonicalUrl,
+                  mimeType: 'video/mp4',
+                },
               },
-            }),
-            16000,
-            'Clip discovery top-up (gemini-3.5-flash-lite)'
+              { text: topUpPrompt },
+            ],
+          },
+        ];
+
+        try {
+          const topUpModel = groundedInVideo ? modelUsed : 'gemini-3.5-flash-lite';
+          const topUpRes = await withTimeout(
+            (abortSignal) =>
+              ai.models.generateContent({
+                model: topUpModel,
+                contents: topUpContents,
+                config: {
+                  systemInstruction: `Return strictly valid JSON matching the schema with "clips" containing EXACTLY ${missing} distinct clips.`,
+                  thinkingConfig: { thinkingLevel: ThinkingLevel.MINIMAL },
+                  responseMimeType: 'application/json',
+                  responseSchema: buildClipSchema(missing),
+                  abortSignal,
+                },
+              }),
+            25000,
+            `Clip discovery top-up (${topUpModel})`
           );
           const extraClips = extractClipObjectsFromModelText(topUpRes.text);
           rawClips.push(...extraClips);
         } catch {
-          // Non-fatal: continue with deterministic expansion if top-up fails
+          // Non-fatal: continue with extracted unique clips if top-up fails
         }
       }
 
@@ -884,24 +913,6 @@ async function startServer() {
         return res.status(502).json({
           error: 'AI completed without returning clip segments. Please try Generate Shorts again.',
           code: 'EMPTY_CLIPS_RESPONSE',
-        });
-      }
-
-      // Guarantee exact clipCount by spacing out distinct timeline windows if model still returned fewer
-      while (rawClips.length < clipCount) {
-        const idx = rawClips.length;
-        const base = rawClips[idx % rawClips.length];
-        const wStart = Math.min(
-          Math.max(0, safeTotalDur - defaultDur - 5),
-          idx * sliceLen + Math.min(15, Math.floor(sliceLen * 0.2))
-        );
-        const partNum = idx + 1;
-        rawClips.push({
-          ...base,
-          title: `${String(base.title || metadata.title).replace(/#shorts/gi, '').trim().slice(0, 44)} Pt.${partNum} #Shorts`,
-          startTime: wStart,
-          endTime: Math.min(safeTotalDur, wStart + defaultDur),
-          hookOverlay: `PART ${partNum}: KEY MOMENT`,
         });
       }
 
@@ -1010,6 +1021,7 @@ async function startServer() {
       return res.json({
         metadata,
         modelUsed,
+        groundedInVideo,
         clips,
       });
     } catch (err) {
@@ -1081,10 +1093,11 @@ async function startServer() {
       const parts: Array<Record<string, unknown>> = [];
 
       if (mediaBase64 && mimeType) {
+        const cleanedBase64 = mediaBase64.replace(/^data:[^;]+;base64,/i, '').trim();
         parts.push({
           inlineData: {
             mimeType,
-            data: mediaBase64,
+            data: cleanedBase64,
           },
         });
       } else if (youtubeUrl) {
@@ -1112,19 +1125,24 @@ async function startServer() {
 
       let response: Awaited<ReturnType<typeof ai.models.generateContent>> | null = null;
       let modelUsed = 'gemini-4-hydrogen';
+      let groundedInVideo = Boolean(mediaBase64);
       let lastErr: unknown = null;
+      const attemptTimeoutMs = youtubeUrl ? 45000 : 20000;
 
       for (const candidateModel of ['gemini-4-hydrogen', 'gemini-3.5-flash-lite']) {
         try {
           response = await withTimeout(
-            ai.models.generateContent({
-              model: candidateModel,
-              contents: [{ role: 'user', parts }],
-            }),
-            12000,
+            (abortSignal) =>
+              ai.models.generateContent({
+                model: candidateModel,
+                contents: [{ role: 'user', parts }],
+                config: { abortSignal },
+              }),
+            attemptTimeoutMs,
             `Media analysis (${candidateModel})`
           );
           modelUsed = candidateModel;
+          groundedInVideo = true;
           break;
         } catch (err) {
           lastErr = err;
@@ -1159,14 +1177,17 @@ async function startServer() {
             }`,
           });
           response = await withTimeout(
-            ai.models.generateContent({
-              model: 'gemini-3.5-flash-lite',
-              contents: [{ role: 'user', parts: fallbackParts }],
-            }),
-            15000,
+            (abortSignal) =>
+              ai.models.generateContent({
+                model: 'gemini-3.5-flash-lite',
+                contents: [{ role: 'user', parts: fallbackParts }],
+                config: { abortSignal },
+              }),
+            20000,
             'Media analysis thumbnail fallback (gemini-3.5-flash-lite)'
           );
           modelUsed = 'gemini-3.5-flash-lite';
+          groundedInVideo = false;
         }
       }
 
@@ -1177,6 +1198,7 @@ async function startServer() {
       return res.json({
         analysis: response.text ?? '',
         modelUsed,
+        groundedInVideo,
       });
     } catch (err) {
       const classified = classifyGeminiError(err);
@@ -1307,6 +1329,10 @@ async function startServer() {
 
       const safeRatio = aspectRatio === '16:9' ? '16:9' : '9:16';
       const safeDuration = /^([3-9]|1[0-5])s$/.test(duration) ? duration : '5s';
+      const allowedResolutions = new Set(['360p', '720p', '1080p']);
+      const safeResolution = (
+        allowedResolutions.has(String(resolution)) ? resolution : '720p'
+      ) as '360p' | '720p' | '1080p';
 
       const ai = getAiClient();
       const interaction = await ai.interactions.create(
@@ -1320,7 +1346,7 @@ async function startServer() {
             type: 'video',
             aspect_ratio: safeRatio,
             duration: safeDuration,
-            resolution,
+            resolution: safeResolution,
           },
         },
         { timeout: 300000 }
@@ -1342,6 +1368,7 @@ async function startServer() {
         videoDataUrl,
         aspectRatio: safeRatio,
         duration: safeDuration,
+        resolution: safeResolution,
         modelUsed: 'gemini-omni-1.2-flash',
       });
     } catch (err) {
@@ -1381,16 +1408,18 @@ async function startServer() {
       for (const attempt of strategyAttempts) {
         try {
           response = await withTimeout(
-            ai.models.generateContent({
-              model: attempt.model,
-              contents: strategyPrompt,
-              config: {
-                systemInstruction,
-                ...(attempt.thinkingLevel
-                  ? { thinkingConfig: { thinkingLevel: attempt.thinkingLevel } }
-                  : {}),
-              },
-            }),
+            (abortSignal) =>
+              ai.models.generateContent({
+                model: attempt.model,
+                contents: strategyPrompt,
+                config: {
+                  systemInstruction,
+                  abortSignal,
+                  ...(attempt.thinkingLevel
+                    ? { thinkingConfig: { thinkingLevel: attempt.thinkingLevel } }
+                    : {}),
+                },
+              }),
             attempt.timeoutMs,
             `Deep strategy (${attempt.model})`
           );
@@ -1913,6 +1942,359 @@ async function startServer() {
     }
   });
 
+  // 11b. Server-side Google Drive -> YouTube SSE Stream Relay (4 MiB resumable chunks)
+  app.post('/api/drive/to-youtube', async (req, res) => {
+    const ytBearer = extractGoogleBearerAuth(req);
+    if (!ytBearer) {
+      return res.status(401).json({ error: 'YouTube OAuth access token required.' });
+    }
+    const driveHeaderRaw = String(req.headers['x-drive-access-token'] || '').trim();
+    const driveBearer = driveHeaderRaw
+      ? driveHeaderRaw.startsWith('Bearer ')
+        ? driveHeaderRaw
+        : `Bearer ${driveHeaderRaw}`
+      : ytBearer;
+
+    const {
+      driveFileId,
+      title,
+      description = '',
+      tags = [],
+      privacyStatus = 'public',
+      scheduledFor,
+      mimeType = 'video/mp4',
+    } = (req.body || {}) as {
+      driveFileId?: string;
+      title?: string;
+      description?: string;
+      tags?: string[];
+      privacyStatus?: 'public' | 'unlisted' | 'private';
+      scheduledFor?: string;
+      mimeType?: string;
+    };
+
+    if (!driveFileId || !/^[a-zA-Z0-9_-]{8,128}$/.test(String(driveFileId))) {
+      return res.status(400).json({ error: 'Valid Google Drive file ID is required.' });
+    }
+    if (!title?.trim()) {
+      return res.status(400).json({ error: 'A Short title is required before uploading to YouTube.' });
+    }
+
+    const clientAbort = new AbortController();
+    const onDisconnect = () => {
+      if (!res.writableEnded) {
+        clientAbort.abort(new Error('Client disconnected during Drive-to-YouTube transfer.'));
+      }
+    };
+    res.on('close', onDisconnect);
+    req.on('close', () => {
+      if (!res.writableEnded && (res.destroyed || req.socket?.destroyed)) {
+        onDisconnect();
+      }
+    });
+
+    res.setHeader('Content-Type', 'text/event-stream; charset=utf-8');
+    res.setHeader('Cache-Control', 'no-cache, no-transform');
+    res.setHeader('Connection', 'keep-alive');
+    res.setHeader('X-Accel-Buffering', 'no');
+    res.flushHeaders?.();
+
+    const sendEvent = (payload: Record<string, unknown>) => {
+      if (res.writableEnded || clientAbort.signal.aborted) return;
+      res.write(`data: ${JSON.stringify(payload)}\n\n`);
+    };
+
+    let reader: ReadableStreamDefaultReader<Uint8Array> | null = null;
+    try {
+      sendEvent({
+        type: 'progress',
+        phase: 'uploading',
+        phasePercent: 2,
+        bytesUploaded: 0,
+        bytesTotal: 0,
+        message: 'Reading video metadata from Google Drive…',
+      });
+
+      const metaRes = await fetch(
+        `https://www.googleapis.com/drive/v3/files/${encodeURIComponent(driveFileId)}?fields=id,name,mimeType,size`,
+        {
+          headers: { Authorization: driveBearer },
+          signal: AbortSignal.any([clientAbort.signal, AbortSignal.timeout(15000)]),
+        }
+      );
+      if (!metaRes.ok) {
+        const errText = await metaRes.text().catch(() => '');
+        const msg =
+          metaRes.status === 401
+            ? 'Google Drive session expired while reading source video. Reconnect Drive and retry.'
+            : `Unable to read Google Drive file metadata (HTTP ${metaRes.status}): ${errText.slice(0, 180)}`;
+        sendEvent({ type: 'error', status: metaRes.status, error: msg });
+        return res.end();
+      }
+      const metaJson = (await metaRes.json().catch(() => ({}))) as {
+        size?: string;
+        mimeType?: string;
+      };
+      let totalBytes = Number(metaJson.size || 0);
+      const resolvedMime = normalizeUploadVideoMimeType(metaJson.mimeType || mimeType || 'video/mp4');
+
+      const driveMediaRes = await fetch(
+        `https://www.googleapis.com/drive/v3/files/${encodeURIComponent(driveFileId)}?alt=media`,
+        {
+          headers: { Authorization: driveBearer },
+          signal: clientAbort.signal,
+        }
+      );
+      if (!driveMediaRes.ok || !driveMediaRes.body) {
+        const errText = await driveMediaRes.text().catch(() => '');
+        const msg =
+          driveMediaRes.status === 401
+            ? 'Google Drive session expired while streaming video bytes. Reconnect Drive and retry.'
+            : `Google Drive download failed (HTTP ${driveMediaRes.status}): ${errText.slice(0, 180)}`;
+        sendEvent({ type: 'error', status: driveMediaRes.status || 502, error: msg });
+        return res.end();
+      }
+      if (!totalBytes) {
+        totalBytes = Number(driveMediaRes.headers.get('content-length') || 0);
+      }
+
+      const ytPayload = buildYouTubePublishPayload(
+        {
+          title: title.trim(),
+          description: description || '',
+          hashtags: Array.isArray(tags) ? tags : [],
+        },
+        { privacyStatus, scheduledFor }
+      );
+
+      const initHeaders: Record<string, string> = {
+        Authorization: ytBearer,
+        'Content-Type': 'application/json; charset=UTF-8',
+        'X-Upload-Content-Type': resolvedMime,
+      };
+      if (totalBytes > 0) {
+        initHeaders['X-Upload-Content-Length'] = String(totalBytes);
+      }
+
+      const initRes = await fetch(ytPayload.endpoint, {
+        method: 'POST',
+        headers: initHeaders,
+        body: JSON.stringify(ytPayload.body),
+        signal: AbortSignal.any([clientAbort.signal, AbortSignal.timeout(25000)]),
+      });
+      if (!initRes.ok) {
+        const errBody = await initRes.text().catch(() => '');
+        sendEvent({
+          type: 'error',
+          status: initRes.status,
+          error: formatYouTubeApiError(initRes.status, errBody, 'upload init'),
+        });
+        return res.end();
+      }
+
+      const uploadSessionUrl = initRes.headers.get('location');
+      if (!uploadSessionUrl || !isAllowedYouTubeUploadUrl(uploadSessionUrl)) {
+        sendEvent({
+          type: 'error',
+          status: 502,
+          error: 'YouTube did not return a valid resumable upload Location URL.',
+        });
+        return res.end();
+      }
+
+      sendEvent({
+        type: 'progress',
+        phase: 'uploading',
+        phasePercent: 5,
+        bytesUploaded: 0,
+        bytesTotal: totalBytes,
+        message: 'Streaming Drive video into YouTube resumable upload…',
+      });
+
+      const CHUNK_BYTES = 4 * 1024 * 1024; // 4 MiB chunks
+      reader = driveMediaRes.body.getReader();
+      let pendingParts: Buffer[] = [];
+      let pendingLen = 0;
+      let driveDone = false;
+      let offset = 0;
+      let youtubeVideoId = '';
+
+      while (!clientAbort.signal.aborted) {
+        while (!driveDone && pendingLen < CHUNK_BYTES) {
+          const { done, value } = await reader.read();
+          if (done) {
+            driveDone = true;
+            break;
+          }
+          if (value && value.byteLength > 0) {
+            const buf = Buffer.from(value.buffer, value.byteOffset, value.byteLength);
+            pendingParts.push(buf);
+            pendingLen += buf.length;
+          }
+        }
+
+        if (pendingLen === 0 && driveDone) {
+          break;
+        }
+
+        const merged = pendingParts.length === 1 ? pendingParts[0] : Buffer.concat(pendingParts, pendingLen);
+        const takeLen = driveDone ? merged.length : Math.min(CHUNK_BYTES, merged.length);
+        let chunkBuf: Buffer = merged.subarray(0, takeLen);
+        if (merged.length > takeLen) {
+          const rem = merged.subarray(takeLen);
+          pendingParts = [rem];
+          pendingLen = rem.length;
+        } else {
+          pendingParts = [];
+          pendingLen = 0;
+        }
+
+        const isFinalUnknownTotal = driveDone && !totalBytes;
+        const knownTotal = totalBytes > 0 ? totalBytes : isFinalUnknownTotal ? offset + chunkBuf.length : 0;
+
+        let chunkUploaded = false;
+        let attempt = 0;
+        while (!chunkUploaded && !clientAbort.signal.aborted) {
+          attempt += 1;
+          const endByte = offset + chunkBuf.length - 1;
+          const contentRange =
+            knownTotal > 0 ? `bytes ${offset}-${endByte}/${knownTotal}` : `bytes ${offset}-${endByte}/*`;
+
+          const putRes = await fetch(uploadSessionUrl, {
+            method: 'PUT',
+            redirect: 'manual',
+            headers: {
+              Authorization: ytBearer,
+              'Content-Type': resolvedMime,
+              'Content-Length': String(chunkBuf.length),
+              'Content-Range': contentRange,
+            },
+            body: new Uint8Array(chunkBuf),
+            signal: AbortSignal.any([clientAbort.signal, AbortSignal.timeout(95000)]),
+          });
+
+          if (putRes.status === 308) {
+            const rangeHeader = putRes.headers.get('range');
+            const confirmed = confirmedBytes(rangeHeader);
+            const expectedEnd = offset + chunkBuf.length;
+            const nextOffset =
+              confirmed !== null && confirmed >= offset && confirmed <= expectedEnd ? confirmed : expectedEnd;
+            if (nextOffset < expectedEnd) {
+              const unsent = chunkBuf.subarray(nextOffset - offset);
+              pendingParts.unshift(unsent);
+              pendingLen += unsent.length;
+            }
+            offset = nextOffset;
+            chunkUploaded = true;
+            const pct =
+              totalBytes > 0
+                ? Math.max(6, Math.min(99, Math.round((offset / totalBytes) * 100)))
+                : driveDone
+                  ? 99
+                  : 50;
+            sendEvent({
+              type: 'progress',
+              phase: 'uploading',
+              phasePercent: pct,
+              bytesUploaded: offset,
+              bytesTotal: totalBytes || offset,
+              message: `Uploaded ${(offset / (1024 * 1024)).toFixed(1)} MB to YouTube (${pct}%)…`,
+            });
+            break;
+          }
+
+          if (putRes.ok) {
+            const uploadText = await putRes.text().catch(() => '');
+            let ytJson: { id?: string } = {};
+            try {
+              ytJson = JSON.parse(uploadText);
+            } catch {
+              // ignore
+            }
+            if (!ytJson.id) {
+              sendEvent({
+                type: 'error',
+                status: 502,
+                error: 'YouTube upload completed without returning a video ID.',
+              });
+              return res.end();
+            }
+            youtubeVideoId = ytJson.id;
+            offset += chunkBuf.length;
+            chunkUploaded = true;
+            break;
+          }
+
+          const retryable = putRes.status === 408 || putRes.status === 429 || putRes.status >= 500;
+          if (retryable && attempt <= 3 && !clientAbort.signal.aborted) {
+            const ra = Number(putRes.headers.get('retry-after') || '');
+            const waitMs = Number.isFinite(ra) && ra > 0 ? Math.min(15000, ra * 1000) : Math.min(8000, 1000 * 2 ** (attempt - 1));
+            await new Promise((r) => setTimeout(r, waitMs));
+            continue;
+          }
+
+          const errText = await putRes.text().catch(() => '');
+          sendEvent({
+            type: 'error',
+            status: putRes.status || 502,
+            error: formatYouTubeApiError(putRes.status || 502, errText, 'chunked upload'),
+          });
+          return res.end();
+        }
+
+        if (youtubeVideoId) {
+          break;
+        }
+      }
+
+      if (clientAbort.signal.aborted) {
+        return res.end();
+      }
+
+      if (!youtubeVideoId) {
+        sendEvent({
+          type: 'error',
+          status: 502,
+          error: 'Drive-to-YouTube stream ended before YouTube confirmed video ID.',
+        });
+        return res.end();
+      }
+
+      const finalTotal = totalBytes || offset;
+      sendEvent({
+        type: 'done',
+        youtubeVideoId,
+        youtubeShortUrl: `https://www.youtube.com/shorts/${youtubeVideoId}`,
+        bytesUploaded: offset,
+        bytesTotal: finalTotal,
+      });
+      return res.end();
+    } catch (err) {
+      if (!clientAbort.signal.aborted) {
+        const errMsg = err instanceof Error ? err.message : 'Drive-to-YouTube stream transfer failed.';
+        sendEvent({
+          type: 'error',
+          status: 500,
+          error: errMsg,
+        });
+      }
+      return res.end();
+    } finally {
+      if (reader) {
+        try {
+          await reader.cancel();
+        } catch {
+          // ignore
+        }
+        try {
+          reader.releaseLock();
+        } catch {
+          // ignore
+        }
+      }
+    }
+  });
+
   app.delete('/api/drive/files/:fileId', async (req, res) => {
     const token = extractGoogleBearerAuth(req);
     if (!token) {
@@ -1942,6 +2324,9 @@ async function startServer() {
   });
 
   // 12. Real H.264 + AAC .mp4 Server Transcoder (converts browser WebM exports into universal MP4 for Drive & YouTube)
+  let activeTranscodes = 0;
+  const MAX_CONCURRENT_TRANSCODES = 2;
+
   app.post(
     '/api/video/transcode-mp4',
     express.raw({
@@ -1949,10 +2334,16 @@ async function startServer() {
       limit: '60mb',
     }),
     async (req, res) => {
+      if (activeTranscodes >= MAX_CONCURRENT_TRANSCODES) {
+        return res.status(429).json({
+          error: 'MP4 transcoder is currently busy with 2 active jobs. Please retry in a few seconds.',
+        });
+      }
       const inputBuffer = Buffer.isBuffer(req.body) ? req.body : Buffer.alloc(0);
       if (inputBuffer.length < 100) {
         return res.status(400).json({ error: 'Input video payload was empty.' });
       }
+      activeTranscodes += 1;
       const uid = `${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 8)}`;
       const inPath = path.join(TRANSCODE_DIR, `transcode_in_${uid}.webm`);
       const outPath = path.join(TRANSCODE_DIR, `transcode_out_${uid}.mp4`);
@@ -1985,20 +2376,33 @@ async function startServer() {
             '+faststart',
             outPath,
           ],
-          40000
+          90000
         );
         if (!fs.existsSync(outPath) || fs.statSync(outPath).size < 100) {
           return res.status(500).json({ error: 'MP4 transcoding produced an empty file.' });
         }
-        const mp4Buffer = fs.readFileSync(outPath);
+        const stat = fs.statSync(outPath);
         res.setHeader('Content-Type', 'video/mp4');
-        res.setHeader('Content-Length', String(mp4Buffer.length));
-        return res.status(200).send(mp4Buffer);
-      } catch (err) {
-        return res.status(500).json({
-          error: err instanceof Error ? err.message : 'MP4 transcoding failed.',
+        res.setHeader('Content-Length', String(stat.size));
+        res.status(200);
+        await new Promise<void>((resolve, reject) => {
+          const readStream = fs.createReadStream(outPath);
+          readStream.on('error', reject);
+          res.on('error', reject);
+          res.on('finish', resolve);
+          res.on('close', resolve);
+          readStream.pipe(res);
         });
+        return;
+      } catch (err) {
+        if (!res.headersSent) {
+          return res.status(500).json({
+            error: err instanceof Error ? err.message : 'MP4 transcoding failed.',
+          });
+        }
+        return;
       } finally {
+        activeTranscodes = Math.max(0, activeTranscodes - 1);
         try {
           if (fs.existsSync(inPath)) fs.unlinkSync(inPath);
         } catch {
@@ -2033,7 +2437,7 @@ async function startServer() {
       const safeDur = Math.max(4, Math.min(120, Number(durationSec) || 30));
 
 
-      type SampleFrame = { timeSec: number; imageBase64: string };
+      type SampleFrame = { timeSec: number; imageBase64: string; mimeType: string };
       const sampleFrames: SampleFrame[] = Array.isArray(frames)
         ? frames
             .filter(
@@ -2043,10 +2447,16 @@ async function startServer() {
                 f.imageBase64.length < 1_500_000
             )
             .slice(0, 8)
-            .map((f, idx) => ({
-              timeSec: Math.max(0, Math.min(safeDur, Number(f.timeSec) || idx * (safeDur / 6))),
-              imageBase64: String(f.imageBase64).replace(/^data:image\/[^;]+;base64,/, ''),
-            }))
+            .map((f, idx) => {
+              const raw = String(f.imageBase64);
+              const mimeMatch = raw.match(/^data:(image\/[a-zA-Z0-9.+-]+);base64,/i);
+              const frameMime = mimeMatch?.[1]?.toLowerCase() || 'image/jpeg';
+              return {
+                timeSec: Math.max(0, Math.min(safeDur, Number(f.timeSec) || idx * (safeDur / 6))),
+                imageBase64: raw.replace(/^data:[^;]+;base64,/i, ''),
+                mimeType: frameMime,
+              };
+            })
         : [];
 
       const captionLines = Array.isArray(captions)
@@ -2091,7 +2501,7 @@ async function startServer() {
         });
         inputParts.push({
           type: 'image',
-          mime_type: 'image/jpeg',
+          mime_type: frame.mimeType,
           data: frame.imageBase64,
         });
       }
@@ -2144,27 +2554,31 @@ async function startServer() {
       let lastErr: unknown = null;
 
       for (const modelCandidate of [
-        { model: 'gemini-4-hydrogen', timeoutMs: 8000 },
-        { model: 'gemini-3.5-flash-lite', timeoutMs: 16000 },
+        { model: 'gemini-4-hydrogen', timeoutMs: 25000 },
+        { model: 'gemini-3.5-flash-lite', timeoutMs: 25000 },
       ]) {
         const candidateModel = modelCandidate.model;
         try {
           const interaction: { output_text?: string } = await withTimeout(
-            ai.interactions.create({
-              model: candidateModel,
-              input: inputParts.length === 1 ? promptText : inputParts,
-              system_instruction:
-                'You are a precision 9:16 vertical cinematography AI. Visually locate active speakers and return calibrated focalX (0..100), focalY (15..75), zoom, and keyframes JSON.',
-              generation_config: {
-                thinking_level: 'low',
-              },
-              store: false,
-              response_format: {
-                type: 'text',
-                mime_type: 'application/json',
-                schema: spotlightSchema,
-              },
-            }),
+            (abortSignal) =>
+              ai.interactions.create(
+                {
+                  model: candidateModel,
+                  input: inputParts.length === 1 ? promptText : inputParts,
+                  system_instruction:
+                    'You are a precision 9:16 vertical cinematography AI. Visually locate active speakers and return calibrated focalX (0..100), focalY (15..75), zoom, and keyframes JSON.',
+                  generation_config: {
+                    thinking_level: 'low',
+                  },
+                  store: false,
+                  response_format: {
+                    type: 'text',
+                    mime_type: 'application/json',
+                    schema: spotlightSchema,
+                  },
+                },
+                { signal: abortSignal }
+              ),
             modelCandidate.timeoutMs,
             `Speaker spotlight (${candidateModel})`
           );
@@ -2220,6 +2634,7 @@ async function startServer() {
         sceneSummary: String(parsedResult.sceneSummary || 'Dynamic speaker tracking calibrated.').slice(0, 240),
         keyframes: normalizedKeyframes,
         framesAnalyzed: sampleFrames.length,
+        visionGrounded: sampleFrames.length > 0,
         modelUsed,
       });
     } catch (err) {
@@ -2232,6 +2647,10 @@ async function startServer() {
   // Google Colab GPU MCP Bridge (JSON-RPC 2.0 MCP Server + Authenticated Relay)
   // ============================================================================
   const resolveBridgeOrigin = (req: express.Request): string => {
+    const appUrl = String(process.env.APP_URL || '').trim().replace(/\/+$/, '');
+    if (appUrl && /^https?:\/\//i.test(appUrl)) {
+      return appUrl;
+    }
     const forwardedProto = String(req.headers['x-forwarded-proto'] || '').split(',')[0].trim();
     const proto = forwardedProto || req.protocol || 'https';
     const host = String(req.headers['x-forwarded-host'] || req.headers.host || `localhost:${PORT}`)
@@ -2404,6 +2823,10 @@ async function startServer() {
       const job = isValidColabIdentifier(jobId, 8, 48) ? colabJobs.get(jobId) : undefined;
       if (!job || job.sessionId !== session.sessionId) {
         return { isError: true, payload: { error: 'Render job not found for this pairing session.' } };
+      }
+      if (job.status === 'cancelled') {
+        cleanupColabJobFiles(jobId);
+        return { isError: true, payload: { error: 'Render job was cancelled.' } };
       }
       const nextStatus = String(args.status || job.status);
       if (
@@ -2580,6 +3003,10 @@ async function startServer() {
       if (!job || job.sessionId !== session.sessionId) {
         return res.status(404).json({ error: 'Render job not found.' });
       }
+      if (job.status === 'cancelled') {
+        cleanupColabJobFiles(jobId);
+        return res.status(409).json({ error: 'Colab render job was cancelled.' });
+      }
       const rawBuf = Buffer.isBuffer(req.body) ? req.body : Buffer.alloc(0);
       if (rawBuf.length < 512 || rawBuf.length > MAX_COLAB_RELAY_BYTES) {
         return res.status(400).json({ error: 'Source video payload must be between 512 bytes and 140 MB.' });
@@ -2664,6 +3091,10 @@ async function startServer() {
       const job = colabJobs.get(jobId);
       if (!job || job.sessionId !== session.sessionId) {
         return res.status(404).json({ error: 'Render job not found for this pairing session.' });
+      }
+      if (job.status === 'cancelled') {
+        cleanupColabJobFiles(jobId);
+        return res.status(409).json({ error: 'Colab render job was cancelled.' });
       }
       const rawBuf = Buffer.isBuffer(req.body) ? req.body : Buffer.alloc(0);
       if (rawBuf.length < 512 || rawBuf.length > MAX_COLAB_RELAY_BYTES) {
@@ -2841,8 +3272,14 @@ async function startServer() {
     });
   });
 
-  // Frontend serving (Vite dev middleware or built dist/)
+  // Unknown API endpoints always return JSON 404 rather than falling back to SPA HTML
+  app.all('/api/*', (_req, res) => {
+    res.status(404).json({ error: 'API route not found.' });
+  });
+
+  // Frontend serving (Vite dev middleware loaded dynamically in dev only, or built dist/)
   if (!IS_PROD) {
+    const { createServer: createViteServer } = await import('vite');
     const vite = await createViteServer({
       server: {
         middlewareMode: true,
@@ -2912,6 +3349,35 @@ export class ErrorOverlay extends HTMLElement {}
     });
   }
 
+  // JSON error handler for body-parser/express errors
+  app.use(
+    (
+      err: unknown,
+      req: express.Request,
+      res: express.Response,
+      next: express.NextFunction
+    ) => {
+      if (res.headersSent) {
+        next(err);
+        return;
+      }
+      const status =
+        typeof err === 'object' &&
+        err !== null &&
+        'status' in err &&
+        typeof (err as { status?: unknown }).status === 'number'
+          ? Number((err as { status: number }).status)
+          : 500;
+      const message =
+        err instanceof Error ? err.message : 'Unexpected server error occurred.';
+      if (req.path.startsWith('/api/') || req.accepts('json')) {
+        res.status(status).json({ error: message });
+      } else {
+        next(err);
+      }
+    }
+  );
+
   const server = http.createServer(app);
 
   // WebSocket Bridge for Live Microphone Transcription (gemini-3.5-transcribe-live)
@@ -2919,6 +3385,33 @@ export class ErrorOverlay extends HTMLElement {}
   const wss = new WebSocketServer({ noServer: true });
   server.on('upgrade', (request, socket, head) => {
     try {
+      const originHeader = request.headers.origin;
+      if (originHeader) {
+        let allowedOrigin = false;
+        try {
+          const parsedOrigin = new URL(originHeader);
+          const originHost = parsedOrigin.host.toLowerCase();
+          const originHostname = parsedOrigin.hostname.toLowerCase();
+          const reqHost = String(request.headers['x-forwarded-host'] || request.headers.host || '')
+            .split(',')[0]
+            .trim()
+            .toLowerCase();
+          const appHost = process.env.APP_URL ? new URL(process.env.APP_URL).host.toLowerCase() : '';
+          allowedOrigin =
+            (Boolean(reqHost) && originHost === reqHost) ||
+            (Boolean(appHost) && originHost === appHost) ||
+            originHostname === 'localhost' ||
+            originHostname === '127.0.0.1';
+        } catch {
+          allowedOrigin = false;
+        }
+        if (!allowedOrigin) {
+          socket.write('HTTP/1.1 403 Forbidden\r\nConnection: close\r\n\r\n');
+          socket.destroy();
+          return;
+        }
+      }
+
       const reqUrl = new URL(request.url || '/', `http://${request.headers.host || 'localhost'}`);
       if (reqUrl.pathname === '/api/ws/transcribe-live') {
         wss.handleUpgrade(request, socket, head, (ws) => {
@@ -2935,9 +3428,40 @@ export class ErrorOverlay extends HTMLElement {}
 
   wss.on('connection', async (clientWs: WebSocket) => {
     let liveSession: Awaited<ReturnType<GoogleGenAI['live']['connect']>> | null = null;
+    let clientClosed = false;
+
+    const cleanupLiveSession = () => {
+      if (liveSession) {
+        try {
+          liveSession.close();
+        } catch {
+          // Ignore close cleanup error
+        }
+        liveSession = null;
+      }
+    };
+
+    clientWs.on('close', () => {
+      clientClosed = true;
+      cleanupLiveSession();
+    });
+
+    clientWs.on('message', (rawData) => {
+      try {
+        const parsed = JSON.parse(rawData.toString()) as { audio?: string };
+        if (parsed.audio && liveSession) {
+          liveSession.sendRealtimeInput({
+            audio: { data: parsed.audio, mimeType: 'audio/pcm;rate=16000' },
+          });
+        }
+      } catch {
+        // Ignore malformed frame
+      }
+    });
+
     try {
       const liveAi = getLiveAiClient();
-      liveSession = await liveAi.live.connect({
+      const connectedSession = await liveAi.live.connect({
         model: 'gemini-3.5-transcribe-live',
         config: {
           responseModalities: [Modality.TEXT],
@@ -2972,41 +3496,63 @@ export class ErrorOverlay extends HTMLElement {}
         },
       });
 
-      if (clientWs.readyState === WebSocket.OPEN) {
-        clientWs.send(JSON.stringify({ ready: true }));
+      if (clientClosed || clientWs.readyState !== WebSocket.OPEN) {
+        try {
+          connectedSession.close();
+        } catch {
+          // ignore
+        }
+        return;
       }
+
+      liveSession = connectedSession;
+      clientWs.send(JSON.stringify({ ready: true }));
     } catch (err) {
       if (clientWs.readyState === WebSocket.OPEN) {
         const classified = classifyGeminiError(err);
         clientWs.send(JSON.stringify({ error: classified.message }));
         clientWs.close();
       }
-      return;
     }
+  });
 
-    clientWs.on('message', (rawData) => {
+  const cleanupTempDirs = () => {
+    for (const dir of [TRANSCODE_DIR, COLAB_TMP_DIR]) {
       try {
-        const parsed = JSON.parse(rawData.toString()) as { audio?: string };
-        if (parsed.audio && liveSession) {
-          liveSession.sendRealtimeInput({
-            audio: { data: parsed.audio, mimeType: 'audio/pcm;rate=16000' },
-          });
+        if (!fs.existsSync(dir)) continue;
+        for (const entry of fs.readdirSync(dir)) {
+          try {
+            fs.rmSync(path.join(dir, entry), { recursive: true, force: true });
+          } catch {
+            // ignore
+          }
         }
       } catch {
-        // Ignore malformed frame
+        // ignore
       }
-    });
+    }
+  };
 
-    clientWs.on('close', () => {
-      if (liveSession) {
-        try {
-          liveSession.close();
-        } catch {
-          // Ignore close cleanup error
-        }
+  let shuttingDown = false;
+  const shutdown = (signalName: string) => {
+    if (shuttingDown) return;
+    shuttingDown = true;
+    console.log(`Received ${signalName}, shutting down ClipPulse AI server...`);
+    for (const wsClient of wss.clients) {
+      try {
+        wsClient.close();
+      } catch {
+        // ignore
       }
+    }
+    cleanupTempDirs();
+    server.close(() => {
+      process.exit(0);
     });
-  });
+    setTimeout(() => process.exit(0), 5000).unref();
+  };
+  process.on('SIGTERM', () => shutdown('SIGTERM'));
+  process.on('SIGINT', () => shutdown('SIGINT'));
 
   server.listen(PORT, '0.0.0.0', () => {
     console.log(`ClipPulse AI server listening on http://localhost:${PORT}`);

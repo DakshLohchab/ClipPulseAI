@@ -4,12 +4,13 @@ import {
   getAuth,
   GoogleAuthProvider,
   onAuthStateChanged,
+  sendEmailVerification,
   signInWithEmailAndPassword,
   signInWithPopup,
   signOut,
   type User,
 } from 'firebase/auth';
-import { doc, getDocFromServer, getFirestore } from 'firebase/firestore';
+import { getFirestore } from 'firebase/firestore';
 import firebaseConfig from '../../firebase-applet-config.json';
 
 const app = initializeApp(firebaseConfig);
@@ -29,9 +30,13 @@ export const YOUTUBE_OAUTH_SCOPES = [
   'https://www.googleapis.com/auth/youtube.readonly',
 ];
 
+const OAUTH_TOKEN_TTL_MS = 55 * 60 * 1000;
+
 // In-memory OAuth access token caches (never persisted in localStorage/sessionStorage)
 let cachedDriveAccessToken: string | null = null;
+let cachedDriveExpiresAtMs = 0;
 let cachedYouTubeAccessToken: string | null = null;
+let cachedYouTubeExpiresAtMs = 0;
 
 export enum OperationType {
   CREATE = 'create',
@@ -48,13 +53,11 @@ export interface FirestoreErrorInfo {
   path: string | null;
   authInfo: {
     userId?: string | null;
-    email?: string | null;
     emailVerified?: boolean | null;
     isAnonymous?: boolean | null;
     tenantId?: string | null;
     providerInfo?: {
       providerId?: string | null;
-      email?: string | null;
     }[];
   };
 }
@@ -68,14 +71,12 @@ export function handleFirestoreError(
     error: error instanceof Error ? error.message : String(error),
     authInfo: {
       userId: auth.currentUser?.uid,
-      email: auth.currentUser?.email,
       emailVerified: auth.currentUser?.emailVerified,
       isAnonymous: auth.currentUser?.isAnonymous,
       tenantId: auth.currentUser?.tenantId,
       providerInfo:
         auth.currentUser?.providerData?.map((provider) => ({
           providerId: provider.providerId,
-          email: provider.email,
         })) || [],
     },
     operationType,
@@ -85,23 +86,13 @@ export function handleFirestoreError(
   throw new Error(JSON.stringify(errInfo));
 }
 
-async function testConnection() {
-  try {
-    await getDocFromServer(doc(db, 'test', 'connection'));
-  } catch (error) {
-    if (error instanceof Error && error.message.includes('the client is offline')) {
-      console.error('Please check your Firebase configuration.');
-    }
-  }
-}
-
-void testConnection();
-
 export function subscribeToAuth(callback: (user: User | null) => void) {
   return onAuthStateChanged(auth, (user) => {
     if (!user) {
       cachedDriveAccessToken = null;
+      cachedDriveExpiresAtMs = 0;
       cachedYouTubeAccessToken = null;
+      cachedYouTubeExpiresAtMs = 0;
     }
     callback(user);
   });
@@ -135,10 +126,13 @@ export async function signInWithGoogle(options?: {
   const credential = GoogleAuthProvider.credentialFromResult(result);
   const accessToken = credential?.accessToken ?? null;
   if (accessToken) {
+    const expiresAtMs = Date.now() + OAUTH_TOKEN_TTL_MS;
     if (scopeMode === 'drive') {
       cachedDriveAccessToken = accessToken;
+      cachedDriveExpiresAtMs = expiresAtMs;
     } else if (scopeMode === 'youtube') {
       cachedYouTubeAccessToken = accessToken;
+      cachedYouTubeExpiresAtMs = expiresAtMs;
     }
   }
   return { user: result.user, accessToken, scopeMode };
@@ -147,7 +141,11 @@ export async function signInWithGoogle(options?: {
 export async function signInWithEmail(email: string, password: string, mode: 'login' | 'signup') {
   try {
     if (mode === 'signup') {
-      return await createUserWithEmailAndPassword(auth, email, password);
+      const cred = await createUserWithEmailAndPassword(auth, email, password);
+      if (cred.user && !cred.user.emailVerified) {
+        void sendEmailVerification(cred.user).catch(() => {});
+      }
+      return cred;
     }
     return await signInWithEmailAndPassword(auth, email, password);
   } catch (err: unknown) {
@@ -162,19 +160,39 @@ export async function signInWithEmail(email: string, password: string, mode: 'lo
 }
 
 export function getCachedDriveToken(): string | null {
+  if (!cachedDriveAccessToken) return null;
+  if (cachedDriveExpiresAtMs > 0 && Date.now() >= cachedDriveExpiresAtMs) {
+    cachedDriveAccessToken = null;
+    cachedDriveExpiresAtMs = 0;
+    return null;
+  }
   return cachedDriveAccessToken;
 }
 
 export function getCachedYouTubeToken(): string | null {
+  if (!cachedYouTubeAccessToken) return null;
+  if (cachedYouTubeExpiresAtMs > 0 && Date.now() >= cachedYouTubeExpiresAtMs) {
+    cachedYouTubeAccessToken = null;
+    cachedYouTubeExpiresAtMs = 0;
+    return null;
+  }
   return cachedYouTubeAccessToken;
+}
+
+export function clearDriveToken() {
+  cachedDriveAccessToken = null;
+  cachedDriveExpiresAtMs = 0;
 }
 
 export function clearYouTubeToken() {
   cachedYouTubeAccessToken = null;
+  cachedYouTubeExpiresAtMs = 0;
 }
 
 export async function logoutUser() {
   cachedDriveAccessToken = null;
+  cachedDriveExpiresAtMs = 0;
   cachedYouTubeAccessToken = null;
+  cachedYouTubeExpiresAtMs = 0;
   await signOut(auth);
 }

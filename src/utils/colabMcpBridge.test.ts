@@ -87,6 +87,9 @@ test('buildColabNotebookJson emits valid Jupyter nbformat 4 notebook bound to br
   assert.ok(script.includes("BRIDGE_URL = 'https://example.run.app'"));
   assert.ok(script.includes('h264_nvenc'));
   assert.ok(script.includes('google.colab'));
+  assert.ok(script.includes('divmod(total_ms, 1000)'));
+  assert.ok(script.includes('get_valid_drive_token'));
+  assert.equal(script.includes('min(iw\\,trunc'), false);
 
   const nbRaw = buildColabNotebookJson({
     bridgeUrl: 'https://example.run.app',

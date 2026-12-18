@@ -1,6 +1,7 @@
 import {
   collection,
   deleteDoc,
+  deleteField,
   doc,
   getDoc,
   getDocs,
@@ -28,6 +29,11 @@ function toIsoString(val: unknown): string {
     return (val as Timestamp).toDate().toISOString();
   }
   return new Date().toISOString();
+}
+
+function nonEmptyStr(val: unknown, fallback: string, maxLen: number): string {
+  const s = String(val ?? '').trim();
+  return (s || fallback).slice(0, maxLen);
 }
 
 export async function loadUserProfile(userId: string): Promise<UserProfileSettings | null> {
@@ -140,27 +146,58 @@ export async function loadUserProjects(ownerId: string): Promise<VideoProject[]>
 
 export async function saveProjectToFirestore(project: VideoProject): Promise<void> {
   const path = `projects/${project.id}`;
+  const ref = doc(db, 'projects', project.id);
+  let exists = false;
   try {
-    await setDoc(doc(db, 'projects', project.id), {
-      ownerId: project.ownerId,
-      youtubeUrl: project.youtubeUrl.slice(0, 512),
-      youtubeVideoId: project.youtubeVideoId.slice(0, 32),
-      title: project.title.slice(0, 200),
-      channelName: project.channelName.slice(0, 140),
-      thumbnailUrl: project.thumbnailUrl.slice(0, 512),
-      durationSeconds: Math.max(1, Math.min(86400, Math.round(project.durationSeconds))),
-      targetClipCount: Math.max(1, Math.min(15, Math.round(project.targetClipCount))),
-      targetDurationRange: project.targetDurationRange,
-      nicheTone: project.nicheTone,
-      publishMode: project.publishMode,
-      status: project.status,
-      clipsCount: Math.max(0, Math.min(30, Math.round(project.clipsCount))),
-      avgViralityScore: Math.max(0, Math.min(100, Number(project.avgViralityScore) || 0)),
-      createdAt: serverTimestamp(),
-      updatedAt: serverTimestamp(),
-    });
+    const snap = await getDoc(ref);
+    exists = snap.exists();
+    const title = nonEmptyStr(project.title, 'Untitled Video', 200);
+    const channelName = nonEmptyStr(project.channelName, 'YouTube Creator', 140);
+    const thumbnailUrl = String(project.thumbnailUrl || '').slice(0, 512);
+    const durationSeconds = Math.max(1, Math.min(86400, Math.round(project.durationSeconds || 600)));
+    const clipsCount = Math.max(0, Math.min(30, Math.round(project.clipsCount || 0)));
+    const avgViralityScore = Math.max(0, Math.min(100, Number(project.avgViralityScore) || 0));
+
+    if (exists) {
+      await updateDoc(ref, {
+        title,
+        channelName,
+        thumbnailUrl,
+        durationSeconds,
+        status: project.status,
+        clipsCount,
+        avgViralityScore,
+        publishMode: project.publishMode,
+        updatedAt: serverTimestamp(),
+      });
+    } else {
+      const youtubeVideoId = nonEmptyStr(project.youtubeVideoId, 'unknown', 32);
+      const youtubeUrl = nonEmptyStr(
+        project.youtubeUrl,
+        `https://www.youtube.com/watch?v=${youtubeVideoId}`,
+        512
+      );
+      await setDoc(ref, {
+        ownerId: project.ownerId,
+        youtubeUrl,
+        youtubeVideoId,
+        title,
+        channelName,
+        thumbnailUrl,
+        durationSeconds,
+        targetClipCount: Math.max(1, Math.min(15, Math.round(project.targetClipCount || 3))),
+        targetDurationRange: project.targetDurationRange,
+        nicheTone: project.nicheTone,
+        publishMode: project.publishMode,
+        status: project.status,
+        clipsCount,
+        avgViralityScore,
+        createdAt: serverTimestamp(),
+        updatedAt: serverTimestamp(),
+      });
+    }
   } catch (error) {
-    handleFirestoreError(error, OperationType.CREATE, path);
+    handleFirestoreError(error, exists ? OperationType.UPDATE : OperationType.CREATE, path);
   }
 }
 
@@ -249,7 +286,9 @@ export async function saveClipToFirestore(clip: GeneratedClip, isUpdate = false)
         createdAt: serverTimestamp(),
         updatedAt: serverTimestamp(),
       };
-      if (safe.scheduledFor) payload.scheduledFor = safe.scheduledFor.slice(0, 64);
+      if (safe.scheduledFor && safe.scheduledFor.trim()) {
+        payload.scheduledFor = safe.scheduledFor.trim().slice(0, 64);
+      }
       if (safe.youtubeShortId) payload.youtubeShortId = safe.youtubeShortId.slice(0, 64);
       await setDoc(ref, payload);
     } else {
@@ -259,8 +298,8 @@ export async function saveClipToFirestore(clip: GeneratedClip, isUpdate = false)
         hashtags: safe.hashtags,
         startTime: safe.startTime,
         endTime: safe.endTime,
-        startFormatted: safe.startFormatted,
-        endFormatted: safe.endFormatted,
+        startFormatted: nonEmptyStr(safe.startFormatted, '00:00', 16),
+        endFormatted: nonEmptyStr(safe.endFormatted, '00:30', 16),
         hookOverlay: safe.hookOverlay,
         captionStyle: safe.captionStyle,
         captionFontSize: safe.captionFontSize,
@@ -272,7 +311,11 @@ export async function saveClipToFirestore(clip: GeneratedClip, isUpdate = false)
         sandboxMode: safe.sandboxMode,
         updatedAt: serverTimestamp(),
       };
-      if (safe.scheduledFor) updatePayload.scheduledFor = safe.scheduledFor.slice(0, 64);
+      if (safe.scheduledFor && safe.scheduledFor.trim()) {
+        updatePayload.scheduledFor = safe.scheduledFor.trim().slice(0, 64);
+      } else {
+        updatePayload.scheduledFor = deleteField();
+      }
       if (safe.youtubeShortId) updatePayload.youtubeShortId = safe.youtubeShortId.slice(0, 64);
       await updateDoc(ref, updatePayload);
     }
@@ -314,27 +357,53 @@ export async function loadScheduledPosts(ownerId: string): Promise<ScheduledPost
 
 export async function saveScheduledPostToFirestore(post: ScheduledPost): Promise<void> {
   const path = `scheduledPosts/${post.id}`;
+  const ref = doc(db, 'scheduledPosts', post.id);
+  let exists = false;
   try {
-    const payload: Record<string, unknown> = {
-      ownerId: post.ownerId,
-      projectId: post.projectId,
-      clipId: post.clipId,
-      title: post.title.slice(0, 120),
-      description: post.description.slice(0, 2000),
-      hashtags: post.hashtags.slice(0, 15),
-      thumbnailUrl: post.thumbnailUrl.slice(0, 512),
-      privacyStatus: post.privacyStatus,
-      scheduledFor: post.scheduledFor.slice(0, 64),
-      status: post.status,
-      publishMode: post.publishMode,
-      apiRequestLog: post.apiRequestLog.slice(0, 4000),
-      createdAt: serverTimestamp(),
-      updatedAt: serverTimestamp(),
-    };
-    if (post.youtubeVideoId) payload.youtubeVideoId = post.youtubeVideoId.slice(0, 64);
-    await setDoc(doc(db, 'scheduledPosts', post.id), payload);
+    const snap = await getDoc(ref);
+    exists = snap.exists();
+    const title = nonEmptyStr(post.title, 'Untitled Short #Shorts', 120);
+    const description = String(post.description || '').slice(0, 2000);
+    const hashtags = (Array.isArray(post.hashtags) ? post.hashtags : []).slice(0, 15);
+    const scheduledFor = nonEmptyStr(post.scheduledFor, new Date().toISOString(), 64);
+    const apiRequestLog = String(post.apiRequestLog || '').slice(0, 4000);
+
+    if (exists) {
+      const updatePayload: Record<string, unknown> = {
+        title,
+        description,
+        hashtags,
+        privacyStatus: post.privacyStatus,
+        scheduledFor,
+        status: post.status,
+        publishMode: post.publishMode,
+        apiRequestLog,
+        updatedAt: serverTimestamp(),
+      };
+      if (post.youtubeVideoId) updatePayload.youtubeVideoId = post.youtubeVideoId.slice(0, 64);
+      await updateDoc(ref, updatePayload);
+    } else {
+      const createPayload: Record<string, unknown> = {
+        ownerId: post.ownerId,
+        projectId: post.projectId,
+        clipId: post.clipId,
+        title,
+        description,
+        hashtags,
+        thumbnailUrl: String(post.thumbnailUrl || '').slice(0, 512),
+        privacyStatus: post.privacyStatus,
+        scheduledFor,
+        status: post.status,
+        publishMode: post.publishMode,
+        apiRequestLog,
+        createdAt: serverTimestamp(),
+        updatedAt: serverTimestamp(),
+      };
+      if (post.youtubeVideoId) createPayload.youtubeVideoId = post.youtubeVideoId.slice(0, 64);
+      await setDoc(ref, createPayload);
+    }
   } catch (error) {
-    handleFirestoreError(error, OperationType.CREATE, path);
+    handleFirestoreError(error, exists ? OperationType.UPDATE : OperationType.CREATE, path);
   }
 }
 

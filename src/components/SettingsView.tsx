@@ -67,6 +67,10 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
   const [isSaving, setIsSaving] = useState(false);
   const [savedNotice, setSavedNotice] = useState(false);
 
+  useEffect(() => {
+    setForm(settings);
+  }, [settings]);
+
   const [colabStatus, setColabStatus] = useState<ColabBridgeStatus | null>(null);
   const [pairingToken, setPairingToken] = useState<string>('');
   const [preferColabGpuState, setPreferColabGpuState] = useState<boolean>(() => getPreferColabGpu());

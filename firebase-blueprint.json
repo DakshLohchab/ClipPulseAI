@@ -120,6 +120,7 @@
         "scheduledFor": { "type": "string", "maxLength": 64 },
         "youtubeShortId": { "type": "string", "maxLength": 64 },
         "sandboxMode": { "type": "boolean" },
+        "studioPrefs": { "type": "object" },
         "createdAt": { "type": "string", "format": "date-time" },
         "updatedAt": { "type": "string", "format": "date-time" }
       },

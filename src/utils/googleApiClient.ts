@@ -1,5 +1,6 @@
 import { resumeVideoUpload } from './resumableUpload';
 import firebaseConfig from '../../firebase-applet-config.json';
+import { clearDriveToken, clearYouTubeToken } from '../lib/firebase';
 import type { DriveFileItem, PrivacyStatus } from '../types/studio';
 import {
   buildYouTubePublishPayload,
@@ -7,6 +8,14 @@ import {
   normalizeUploadVideoMimeType,
 } from './studioLogic';
 import type { RenderProgressEvent } from './renderProgress';
+
+export class ServerRelayNotFoundError extends Error {
+  readonly status = 404;
+  constructor(message = 'Server Drive-to-YouTube relay endpoint not found.') {
+    super(message);
+    this.name = 'ServerRelayNotFoundError';
+  }
+}
 
 export const OAUTH_GCP_PROJECT_ID = firebaseConfig.projectId || 'gen-lang-client-0353381833';
 export const YOUTUBE_API_ENABLE_URL = `https://console.cloud.google.com/apis/library/youtube.googleapis.com?project=${encodeURIComponent(
@@ -318,8 +327,8 @@ export async function uploadShortToYouTubeDirect(params: {
           ? `Uploading Drive MP4 to YouTube (${percent}%)`
           : `Uploading 9:16 Short to YouTube (${percent}%)`,
         detailText: sourceLabel
-          ? `Sending "${sourceLabel}" from Google Drive via 4 MB YouTube chunks.`
-          : 'Sending verified 4 MB resumable chunks directly to YouTube.',
+          ? `Sending "${sourceLabel}" from Google Drive via 1 MB YouTube chunks.`
+          : 'Sending verified 1 MB resumable chunks directly to YouTube.',
         bytesUploaded: Math.round((renderedBlob.size * percent) / 100),
         bytesTotal: renderedBlob.size,
       });
@@ -334,6 +343,260 @@ export async function uploadShortToYouTubeDirect(params: {
       mode: 'youtube_resumable', youtubeVideoId, bytesUploaded: renderedBlob.size,
       mimeType: safeMime, payload: payload.body,
     }, null, 2),
+  };
+}
+
+export async function transferDriveFileToYouTubeViaServer(params: {
+  youtubeAccessToken: string;
+  driveAccessToken?: string | null;
+  driveFileId: string;
+  title: string;
+  description: string;
+  tags: string[];
+  privacyStatus: PrivacyStatus;
+  scheduledFor?: string;
+  mimeType?: string;
+  fileSizeBytes?: number;
+  fileName?: string;
+  signal?: AbortSignal;
+  phasePercentStart?: number;
+  onProgress?: (stage: string) => void;
+  onProgressEvent?: (ev: RenderProgressEvent) => void;
+}): Promise<DirectYouTubeUploadResult> {
+  const {
+    youtubeAccessToken,
+    driveAccessToken,
+    driveFileId,
+    title,
+    description,
+    tags,
+    privacyStatus,
+    scheduledFor,
+    mimeType,
+    fileSizeBytes,
+    fileName,
+    signal,
+    phasePercentStart = 0,
+    onProgress,
+    onProgressEvent,
+  } = params;
+
+  const cleanYtToken = String(youtubeAccessToken || '').trim();
+  if (!cleanYtToken) {
+    throw new Error('YouTube OAuth access token is missing. Click "Connect YouTube" first.');
+  }
+  const cleanDriveToken = String(driveAccessToken || '').trim();
+  if (scheduledFor && !(Date.parse(scheduledFor) > Date.now())) {
+    throw new Error('The scheduled time has passed. Choose a future time.');
+  }
+  if (signal?.aborted) {
+    throw new DOMException('Drive-to-YouTube upload cancelled.', 'AbortError');
+  }
+
+  const mapPhasePct = (rawPct: number) => {
+    const start = Math.max(0, Math.min(80, phasePercentStart));
+    return Math.min(
+      100,
+      Math.round(start + ((100 - start) * Math.max(0, Math.min(100, rawPct))) / 100)
+    );
+  };
+
+  onProgress?.('Streaming Drive file directly to YouTube...');
+  onProgressEvent?.({
+    phase: 'uploading',
+    phasePercent: mapPhasePct(4),
+    stageLabel: 'Connecting Drive -> YouTube relay...',
+    detailText: fileName
+      ? `Streaming "${fileName}" directly between Google servers.`
+      : 'Opening server-side Drive -> YouTube resumable transfer.',
+    bytesUploaded: 0,
+    bytesTotal: fileSizeBytes,
+  });
+
+  const headers: Record<string, string> = {
+    'Content-Type': 'application/json',
+    'X-Google-Access-Token': cleanYtToken,
+  };
+  if (cleanDriveToken) {
+    headers['X-Drive-Access-Token'] = cleanDriveToken;
+  }
+
+  const res = await fetch('/api/drive/to-youtube', {
+    method: 'POST',
+    headers,
+    body: JSON.stringify({
+      driveFileId,
+      title,
+      description,
+      tags,
+      privacyStatus,
+      scheduledFor,
+      mimeType,
+    }),
+    signal,
+  });
+
+  if (res.status === 404) {
+    throw new ServerRelayNotFoundError();
+  }
+
+  if (!res.ok) {
+    const raw = await res.text().catch(() => '');
+    let errMsg = '';
+    try {
+      errMsg = (JSON.parse(raw) as { error?: string }).error || '';
+    } catch {
+      errMsg = raw.slice(0, 240);
+    }
+    if (res.status === 401) {
+      if (/drive/i.test(errMsg)) {
+        clearDriveToken();
+      } else {
+        clearYouTubeToken();
+      }
+    }
+    throw new Error(errMsg || `Drive-to-YouTube relay failed (HTTP ${res.status}).`);
+  }
+
+  if (!res.body || typeof res.body.getReader !== 'function') {
+    throw new Error('Server relay response did not provide a readable event stream.');
+  }
+
+  const reader = res.body.getReader();
+  const decoder = new TextDecoder();
+  let buffer = '';
+  type RelayDonePayload = {
+    youtubeVideoId: string;
+    youtubeShortUrl?: string;
+    bytesUploaded?: number;
+    bytesTotal?: number;
+  };
+  const state: { donePayload: RelayDonePayload | null } = { donePayload: null };
+
+  const processEventBlock = (block: string) => {
+    const dataLines = block
+      .split(/\r?\n/)
+      .filter((line) => line.startsWith('data:'))
+      .map((line) => line.slice(5).trim());
+    if (dataLines.length === 0) return;
+    const rawJson = dataLines.join('\n');
+    let evt: {
+      type?: string;
+      phase?: string;
+      phasePercent?: number;
+      bytesUploaded?: number;
+      bytesTotal?: number;
+      message?: string;
+      youtubeVideoId?: string;
+      youtubeShortUrl?: string;
+      status?: number;
+      error?: string;
+    } | null = null;
+    try {
+      evt = JSON.parse(rawJson);
+    } catch {
+      return;
+    }
+    if (!evt) return;
+
+    if (evt.type === 'progress') {
+      const pct = Number.isFinite(evt.phasePercent) ? Number(evt.phasePercent) : 0;
+      const msg = evt.message || `Uploading to YouTube · ${pct}%`;
+      onProgress?.(msg);
+      onProgressEvent?.({
+        phase: 'uploading',
+        phasePercent: mapPhasePct(Math.max(4, pct)),
+        stageLabel: msg,
+        detailText: fileName
+          ? `Server relay streaming "${fileName}" to YouTube.`
+          : 'Streaming 4 MB chunks directly from Google Drive to YouTube.',
+        bytesUploaded: evt.bytesUploaded,
+        bytesTotal: evt.bytesTotal ?? fileSizeBytes,
+      });
+    } else if (evt.type === 'error') {
+      const msg = evt.error || `Drive-to-YouTube relay error (HTTP ${evt.status || 500}).`;
+      if (evt.status === 401) {
+        if (/drive/i.test(msg)) {
+          clearDriveToken();
+        } else {
+          clearYouTubeToken();
+        }
+      }
+      throw new Error(msg);
+    } else if (evt.type === 'done' && evt.youtubeVideoId) {
+      state.donePayload = {
+        youtubeVideoId: evt.youtubeVideoId,
+        youtubeShortUrl: evt.youtubeShortUrl,
+        bytesUploaded: evt.bytesUploaded,
+        bytesTotal: evt.bytesTotal ?? fileSizeBytes,
+      };
+    }
+  };
+
+  try {
+    while (true) {
+      if (signal?.aborted) {
+        void reader.cancel().catch(() => {});
+        throw new DOMException('Drive-to-YouTube upload cancelled.', 'AbortError');
+      }
+      const { done, value } = await reader.read();
+      if (value) {
+        buffer += decoder.decode(value, { stream: !done });
+        const parts = buffer.split(/\r?\n\r?\n/);
+        buffer = parts.pop() || '';
+        for (const part of parts) {
+          if (part.trim()) processEventBlock(part);
+        }
+      }
+      if (done) {
+        buffer += decoder.decode();
+        if (buffer.trim()) {
+          processEventBlock(buffer);
+        }
+        break;
+      }
+    }
+  } finally {
+    reader.releaseLock();
+  }
+
+  const finalDone = state.donePayload;
+  if (!finalDone) {
+    throw new Error('Drive-to-YouTube upload stream ended before YouTube confirmed completion.');
+  }
+
+  onProgressEvent?.({
+    phase: 'uploading',
+    phasePercent: 100,
+    stageLabel: 'YouTube upload complete',
+    detailText: `Video ID: ${finalDone.youtubeVideoId}`,
+    bytesUploaded: finalDone.bytesUploaded ?? finalDone.bytesTotal ?? fileSizeBytes,
+    bytesTotal: finalDone.bytesTotal ?? fileSizeBytes,
+  });
+
+  const safeMime = normalizeUploadVideoMimeType(mimeType);
+  const payload = buildYouTubePublishPayload(
+    { title, description, hashtags: tags },
+    { privacyStatus, scheduledFor }
+  );
+  return {
+    mode: 'youtube',
+    uploadedToYouTube: true,
+    status: scheduledFor ? 'scheduled' : 'published',
+    youtubeVideoId: finalDone.youtubeVideoId,
+    requestLog: JSON.stringify(
+      {
+        mode: 'server_drive_to_youtube_sse',
+        youtubeVideoId: finalDone.youtubeVideoId,
+        youtubeShortUrl: finalDone.youtubeShortUrl,
+        bytesUploaded: finalDone.bytesUploaded,
+        bytesTotal: finalDone.bytesTotal,
+        mimeType: safeMime,
+        payload: payload.body,
+      },
+      null,
+      2
+    ),
   };
 }
 
@@ -361,6 +624,10 @@ export async function listDriveFilesDirect(accessToken: string): Promise<DriveFi
     // ignore
   }
   if (!res.ok) {
+    if (res.status === 401) {
+      clearDriveToken();
+      throw new Error('Your Google Drive session expired. Click "Connect Google Drive" again and retry.');
+    }
     throw new Error(data?.error?.message || `Unable to list Google Drive files (HTTP ${res.status}).`);
   }
   return Array.isArray(data.files) ? data.files : [];
@@ -412,6 +679,10 @@ export async function uploadDriveFileDirect(
     // ignore
   }
   if (!res.ok) {
+    if (res.status === 401) {
+      clearDriveToken();
+      throw new Error('Your Google Drive session expired. Click "Connect Google Drive" again and retry.');
+    }
     throw new Error(data?.error?.message || `Failed to save file to Google Drive (HTTP ${res.status}).`);
   }
   return data;
@@ -430,92 +701,153 @@ export async function uploadDriveBinaryFileDirect(
   if (options?.signal?.aborted) {
     throw new DOMException('Google Drive upload cancelled.', 'AbortError');
   }
+  if (!blob || blob.size <= 0) {
+    throw new Error('Cannot upload an empty video file to Google Drive.');
+  }
   const cleanMime = (mimeType || blob.type || 'video/mp4').split(';')[0].trim();
-  const boundary = `clippulse_mp4_${Date.now().toString(36)}`;
-  const metadataPart =
-    `--${boundary}\r\n` +
-    'Content-Type: application/json; charset=UTF-8\r\n\r\n' +
-    `${JSON.stringify({ name: fileName.trim().slice(0, 140), mimeType: cleanMime })}\r\n` +
-    `--${boundary}\r\n` +
-    `Content-Type: ${cleanMime}\r\n\r\n`;
-  const closingPart = `\r\n--${boundary}--\r\n`;
-  const multipartBlob = new Blob([metadataPart, blob, closingPart], {
-    type: `multipart/related; boundary=${boundary}`,
-  });
+  const safeName = fileName.trim().slice(0, 140) || 'ClipPulse_Short.mp4';
 
-  return await new Promise<DriveFileItem>((resolve, reject) => {
-    const xhr = new XMLHttpRequest();
-    xhr.open(
-      'POST',
-      'https://www.googleapis.com/upload/drive/v3/files?uploadType=multipart&fields=id,name,mimeType,size,webViewLink,modifiedTime'
+  options?.onProgress?.({ percent: 2, loadedBytes: 0, totalBytes: blob.size });
+
+  // 1. Initiate a Google Drive resumable upload session (supports files > 5 MB)
+  const initRes = await fetchWithTimeout(
+    'https://www.googleapis.com/upload/drive/v3/files?uploadType=resumable&fields=id,name,mimeType,size,webViewLink,modifiedTime',
+    {
+      method: 'POST',
+      headers: {
+        Authorization: `Bearer ${accessToken}`,
+        'Content-Type': 'application/json; charset=UTF-8',
+        'X-Upload-Content-Type': cleanMime,
+        'X-Upload-Content-Length': String(blob.size),
+      },
+      body: JSON.stringify({ name: safeName, mimeType: cleanMime }),
+    },
+    20000,
+    'Google Drive upload setup',
+    options?.signal
+  );
+
+  if (initRes.status === 401) {
+    clearDriveToken();
+    throw new Error('Your Google Drive session expired. Click "Connect Google Drive" again and retry.');
+  }
+
+  const sessionUri = initRes.headers.get('Location');
+  if (!initRes.ok || !sessionUri) {
+    const rawErr = await initRes.text().catch(() => '');
+    let msg = '';
+    try {
+      msg = (JSON.parse(rawErr) as { error?: { message?: string } })?.error?.message || '';
+    } catch {
+      msg = rawErr.slice(0, 200);
+    }
+    throw new Error(msg || `Failed to start Google Drive upload session (HTTP ${initRes.status}).`);
+  }
+
+  // 2. Upload chunks via XHR so large MP4s stream cleanly with smooth live progress
+  const DRIVE_CHUNK_BYTES = 4 * 1024 * 1024; // 4 MiB (multiple of 256 KiB)
+  let offset = 0;
+
+  while (offset < blob.size) {
+    if (options?.signal?.aborted) {
+      throw new DOMException('Google Drive upload cancelled.', 'AbortError');
+    }
+    const end = Math.min(offset + DRIVE_CHUNK_BYTES, blob.size);
+    const chunk = blob.slice(offset, end);
+
+    const chunkResult = await new Promise<{ done: true; file: DriveFileItem } | { done: false; nextOffset: number }>(
+      (resolve, reject) => {
+        const xhr = new XMLHttpRequest();
+        xhr.open('PUT', sessionUri);
+        xhr.timeout = 95000;
+        xhr.setRequestHeader('Content-Type', cleanMime);
+        xhr.setRequestHeader('Content-Range', `bytes ${offset}-${end - 1}/${blob.size}`);
+
+        const onAbort = () => {
+          try {
+            xhr.abort();
+          } catch {
+            // ignore
+          }
+          reject(new DOMException('Google Drive upload cancelled.', 'AbortError'));
+        };
+        options?.signal?.addEventListener('abort', onAbort, { once: true });
+
+        const cleanup = () => {
+          options?.signal?.removeEventListener('abort', onAbort);
+        };
+
+        xhr.upload.onprogress = (ev) => {
+          const chunkLoaded = ev.lengthComputable && ev.total > 0 ? ev.loaded : chunk.size;
+          const totalLoaded = Math.min(blob.size, offset + chunkLoaded);
+          const pct = Math.max(2, Math.min(99, Math.round((totalLoaded / blob.size) * 100)));
+          options?.onProgress?.({
+            percent: pct,
+            loadedBytes: totalLoaded,
+            totalBytes: blob.size,
+          });
+        };
+
+        xhr.onload = () => {
+          cleanup();
+          if (xhr.status === 308) {
+            const rangeHeader = xhr.getResponseHeader('Range');
+            const m = rangeHeader ? /^bytes=0-(\d+)$/i.exec(rangeHeader) : null;
+            const nextOffset = m ? Number(m[1]) + 1 : end;
+            const pct = Math.max(2, Math.min(99, Math.round((nextOffset / blob.size) * 100)));
+            options?.onProgress?.({
+              percent: pct,
+              loadedBytes: nextOffset,
+              totalBytes: blob.size,
+            });
+            resolve({ done: false, nextOffset });
+            return;
+          }
+          let data: DriveFileItem & { error?: { message?: string } } = {} as DriveFileItem & {
+            error?: { message?: string };
+          };
+          try {
+            data = JSON.parse(xhr.responseText || '{}');
+          } catch {
+            // ignore
+          }
+          if (xhr.status >= 200 && xhr.status < 300) {
+            options?.onProgress?.({ percent: 100, loadedBytes: blob.size, totalBytes: blob.size });
+            resolve({ done: true, file: data });
+          } else if (xhr.status === 401) {
+            clearDriveToken();
+            reject(new Error('Your Google Drive session expired. Click "Connect Google Drive" again and retry.'));
+          } else {
+            reject(new Error(data?.error?.message || `Failed to save MP4 to Google Drive (HTTP ${xhr.status}).`));
+          }
+        };
+
+        xhr.onerror = () => {
+          cleanup();
+          reject(new Error('Network error while uploading MP4 to Google Drive.'));
+        };
+
+        xhr.ontimeout = () => {
+          cleanup();
+          reject(new Error('Google Drive MP4 upload timed out after 95s. Please retry.'));
+        };
+
+        xhr.onabort = () => {
+          cleanup();
+          reject(new DOMException('Google Drive upload cancelled.', 'AbortError'));
+        };
+
+        xhr.send(chunk);
+      }
     );
-    xhr.timeout = 95000;
-    xhr.setRequestHeader('Authorization', `Bearer ${accessToken}`);
-    xhr.setRequestHeader('Content-Type', `multipart/related; boundary=${boundary}`);
 
-    const onAbort = () => {
-      try {
-        xhr.abort();
-      } catch {
-        // ignore
-      }
-      reject(new DOMException('Google Drive upload cancelled.', 'AbortError'));
-    };
-    options?.signal?.addEventListener('abort', onAbort, { once: true });
+    if (chunkResult.done) {
+      return chunkResult.file;
+    }
+    offset = chunkResult.nextOffset;
+  }
 
-    const cleanup = () => {
-      options?.signal?.removeEventListener('abort', onAbort);
-    };
-
-    xhr.upload.onprogress = (ev) => {
-      const total = ev.lengthComputable && ev.total > 0 ? ev.total : multipartBlob.size;
-      const loaded = Math.min(total, ev.loaded);
-      const pct = total > 0 ? Math.max(1, Math.min(99, Math.round((loaded / total) * 100))) : 50;
-      options?.onProgress?.({
-        percent: pct,
-        loadedBytes: Math.min(blob.size, Math.round((blob.size * pct) / 100)),
-        totalBytes: blob.size,
-      });
-    };
-
-    xhr.onload = () => {
-      cleanup();
-      let data: DriveFileItem & { error?: { message?: string } } = {} as DriveFileItem & {
-        error?: { message?: string };
-      };
-      try {
-        data = JSON.parse(xhr.responseText || '{}');
-      } catch {
-        // ignore
-      }
-      if (xhr.status >= 200 && xhr.status < 300) {
-        options?.onProgress?.({ percent: 100, loadedBytes: blob.size, totalBytes: blob.size });
-        resolve(data);
-      } else if (xhr.status === 401) {
-        reject(new Error('Your Google Drive session expired. Click "Connect Google Drive" again and retry.'));
-      } else {
-        reject(new Error(data?.error?.message || `Failed to save MP4 to Google Drive (HTTP ${xhr.status}).`));
-      }
-    };
-
-    xhr.onerror = () => {
-      cleanup();
-      reject(new Error('Network error while uploading MP4 to Google Drive.'));
-    };
-
-    xhr.ontimeout = () => {
-      cleanup();
-      reject(new Error('Google Drive MP4 upload timed out after 95s. Please retry.'));
-    };
-
-    xhr.onabort = () => {
-      cleanup();
-      reject(new DOMException('Google Drive upload cancelled.', 'AbortError'));
-    };
-
-    options?.onProgress?.({ percent: 2, loadedBytes: 0, totalBytes: blob.size });
-    xhr.send(multipartBlob);
-  });
+  throw new Error('Google Drive upload ended unexpectedly without confirming file metadata.');
 }
 
 export async function downloadDriveFileBlobDirect(
@@ -545,6 +877,7 @@ export async function downloadDriveFileBlobDirect(
       msg = rawText.slice(0, 200);
     }
     if (res.status === 401) {
+      clearDriveToken();
       throw new Error('Your Google Drive session expired. Reconnect Google Drive and retry.');
     }
     throw new Error(msg || `Unable to download video from Google Drive (HTTP ${res.status}).`);
@@ -591,8 +924,9 @@ export async function transcodeVideoToMp4(
   inputBlob: Blob,
   onProgress?: (stage: string) => void,
   onProgressEvent?: (ev: RenderProgressEvent) => void,
-  signal?: AbortSignal
-): Promise<{ blob: Blob; mimeType: string }> {
+  signal?: AbortSignal,
+  onWarning?: (warning: string) => void
+): Promise<{ blob: Blob; mimeType: string; warning?: string }> {
   if (signal?.aborted) {
     throw new DOMException('Render cancelled.', 'AbortError');
   }
@@ -621,12 +955,23 @@ export async function transcodeVideoToMp4(
         headers: { 'Content-Type': 'application/octet-stream' },
         body: inputBlob,
       },
-      45000,
+      105000,
       'MP4 conversion',
       signal
     );
     if (!res.ok) {
-      return { blob: inputBlob, mimeType: baseMime || 'video/webm' };
+      const errBody = await res.text().catch(() => '');
+      let errMsg = '';
+      try {
+        errMsg = (JSON.parse(errBody) as { error?: string }).error || '';
+      } catch {
+        errMsg = errBody.slice(0, 140);
+      }
+      const warning = errMsg
+        ? `MP4 transcode skipped (${errMsg}); kept original WebM recording.`
+        : `MP4 transcode returned HTTP ${res.status}; kept original WebM recording.`;
+      onWarning?.(warning);
+      return { blob: inputBlob, mimeType: baseMime || 'video/webm', warning };
     }
     onProgressEvent?.({
       phase: 'encoding',
@@ -636,7 +981,9 @@ export async function transcodeVideoToMp4(
     });
     const mp4Blob = await res.blob();
     if (!mp4Blob || mp4Blob.size < 200) {
-      return { blob: inputBlob, mimeType: baseMime || 'video/webm' };
+      const warning = 'MP4 transcode returned an empty stream; kept original WebM recording.';
+      onWarning?.(warning);
+      return { blob: inputBlob, mimeType: baseMime || 'video/webm', warning };
     }
     onProgressEvent?.({
       phase: 'encoding',
@@ -652,7 +999,12 @@ export async function transcodeVideoToMp4(
     if (signal?.aborted || (err instanceof DOMException && err.name === 'AbortError')) {
       throw new DOMException('Render cancelled.', 'AbortError');
     }
-    return { blob: inputBlob, mimeType: baseMime || 'video/webm' };
+    const warning =
+      err instanceof Error
+        ? `MP4 transcode unavailable (${err.message}); kept original WebM recording.`
+        : 'MP4 transcode unavailable; kept original WebM recording.';
+    onWarning?.(warning);
+    return { blob: inputBlob, mimeType: baseMime || 'video/webm', warning };
   }
 }
 
@@ -673,6 +1025,10 @@ export async function deleteDriveFileDirect(accessToken: string, fileId: string)
       msg = (JSON.parse(rawText) as { error?: { message?: string } })?.error?.message || '';
     } catch {
       msg = rawText.slice(0, 200);
+    }
+    if (res.status === 401) {
+      clearDriveToken();
+      throw new Error('Your Google Drive session expired. Click "Connect Google Drive" again and retry.');
     }
     throw new Error(msg || `Failed to delete file from Google Drive (HTTP ${res.status}).`);
   }

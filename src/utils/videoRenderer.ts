@@ -194,6 +194,7 @@ export async function renderVerticalShortVideo(params: {
   signal?: AbortSignal;
   onProgress?: (stage: string) => void;
   onProgressEvent?: (ev: RenderProgressEvent) => void;
+  onWarning?: (warning: string) => void;
 }): Promise<RenderedShortVideo> {
   const { clip, project, uploadedVideoEl, signal, onProgress, onProgressEvent } = params;
   const throwIfAborted = () => {
@@ -234,6 +235,14 @@ export async function renderVerticalShortVideo(params: {
     }
     console.warn('Colab GPU bridge fallback to browser renderer:', colabErr);
     onProgress?.('Colab GPU unavailable mid-job; continuing in browser renderer…');
+    onProgressEvent?.({
+      phase: 'preparing',
+      phasePercent: 10,
+      stageLabel: 'Switching to browser renderer…',
+      detailText: 'Colab GPU unavailable mid-job; continuing directly in browser.',
+      resetMonotonic: true,
+      engineLabel: 'Browser 9:16 Renderer',
+    });
   }
 
   if (typeof MediaRecorder === 'undefined') {
@@ -360,6 +369,7 @@ export async function renderVerticalShortVideo(params: {
   let speechSampleBuf: Uint8Array<ArrayBuffer> | null = null;
   let musicDuckGain: GainNode | null = null;
   let musicSourceNode: AudioBufferSourceNode | null = null;
+  let keepAliveOsc: OscillatorNode | null = null;
 
   const musicTrackId = clip.backgroundMusicTrackId || 'neon-pulse';
   const musicVolume = clip.backgroundMusicVolume ?? 35;
@@ -383,7 +393,7 @@ export async function renderVerticalShortVideo(params: {
         audioCtx = candidateCtx;
         const dest = audioCtx.createMediaStreamDestination();
 
-        if (ownedVideoEl) {
+        if (ownedVideoEl && clip.copyrightAudioMode !== 'safe-muted') {
           try {
             const mediaSrc = audioCtx.createMediaElementSource(ownedVideoEl);
             const analyser = audioCtx.createAnalyser();
@@ -436,6 +446,7 @@ export async function renderVerticalShortVideo(params: {
           osc.connect(gain);
           gain.connect(dest);
           osc.start();
+          keepAliveOsc = osc;
         }
 
         const audioTrack = dest.stream.getAudioTracks()[0];
@@ -450,6 +461,9 @@ export async function renderVerticalShortVideo(params: {
     // Video-only fallback if WebAudio fails
   }
 
+  const playbackRate = clip.copyrightAudioMode === 'tempo-shift' ? 1.04 : 1.0;
+  const outputDurationSec = Number((renderDurationSec / playbackRate).toFixed(2));
+
   const updateLiveDucking = (t: number, sourceOffsetSec: number) => {
     if (!audioCtx || !musicDuckGain) return;
     let rms = 0;
@@ -462,11 +476,12 @@ export async function renderVerticalShortVideo(params: {
       }
       rms = Math.min(1, Math.sqrt(sumSq / speechSampleBuf.length) * 4.5);
     }
+    const scaledT = t * playbackRate;
     const activeCap = Boolean(
       getActiveCaption(clip.captions || [], sourceOffsetSec) ||
-        getActiveCaption(clip.captions || [], t)
+        getActiveCaption(clip.captions || [], scaledT)
     );
-    const isOutro = renderDurationSec - t <= 1.2 && Boolean(outroCta);
+    const isOutro = outputDurationSec - t <= 1.2 && Boolean(outroCta);
     const duck = computeDuckingGain({
       musicVolume,
       autoDucking,
@@ -517,10 +532,10 @@ export async function renderVerticalShortVideo(params: {
     }
   };
 
-  // Helper to draw a single 9:16 composite frame at elapsed time `t`
+  // Helper to draw a single 9:16 composite frame at wall-clock elapsed time `t`
   const drawCompositeFrame = (t: number) => {
-    const progress = Math.min(1, Math.max(0, t / renderDurationSec));
-    const timelineT = t;
+    const progress = Math.min(1, Math.max(0, t / Math.max(0.1, outputDurationSec)));
+    const timelineT = Math.min(renderDurationSec, t * playbackRate);
     const activeCutInfo = getActiveCutAtTime(cuts, timelineT);
     const cutZoom = activeCutInfo.cut?.zoom ?? 1.04;
     const isWhipZoom =
@@ -618,9 +633,12 @@ export async function renderVerticalShortVideo(params: {
 
     if (cropMode === 'smart-blur') {
       const framePad = 14;
-      const boxX = Math.max(framePad, rect.dx);
-      const boxW = Math.min(canvas.width - framePad * 2, rect.dw);
-      const boxH = Math.min(canvas.height * 0.54, rect.dh);
+      const maxBoxW = Math.max(1, canvas.width - framePad * 2);
+      const maxBoxH = Math.max(1, Math.round(canvas.height * 0.54));
+      const boxScale = Math.min(1, maxBoxW / Math.max(1, rect.dw), maxBoxH / Math.max(1, rect.dh));
+      const boxW = Math.max(1, Math.round(rect.dw * boxScale));
+      const boxH = Math.max(1, Math.round(rect.dh * boxScale));
+      const boxX = Math.round((canvas.width - boxW) / 2);
       const boxY = Math.round((canvas.height - boxH) * 0.44);
 
       ctx.beginPath();
@@ -678,7 +696,7 @@ export async function renderVerticalShortVideo(params: {
       ctx.fillText(hookText.toUpperCase().slice(0, 34), canvas.width / 2, 105);
     }
 
-    const isOutro = renderDurationSec - t <= 1.2 && Boolean(outroCta);
+    const isOutro = outputDurationSec - t <= 1.2 && Boolean(outroCta);
     if (isOutro) {
       ctx.fillStyle = 'rgba(16, 185, 129, 0.92)';
       ctx.beginPath();
@@ -692,7 +710,7 @@ export async function renderVerticalShortVideo(params: {
     } else {
       const seg =
         getActiveCaption(clip.captions || [], activeCutInfo.sourceOffsetSec) ||
-        getActiveCaption(clip.captions || [], t);
+        getActiveCaption(clip.captions || [], timelineT);
       if (seg && seg.text) {
         const yPos = Math.round(((clip.captionYPosition || 72) / 100) * canvas.height);
         const fontPx = Math.max(22, Math.round((clip.captionFontSize || 28) * 1.05));
@@ -745,9 +763,9 @@ export async function renderVerticalShortVideo(params: {
     phase: 'rendering',
     phasePercent: 1,
     stageLabel: `Rendering 9:16 frames${capturedRealAudio || hasMusicBed ? ' + ducked audio' : ''}`,
-    detailText: `${renderDurationSec.toFixed(1)}s vertical export · Gemini Speaker Spotlight active`,
+    detailText: `${outputDurationSec.toFixed(1)}s vertical export · Gemini Speaker Spotlight active`,
     clipCurrentSec: 0,
-    clipDurationSec: renderDurationSec,
+    clipDurationSec: outputDurationSec,
   });
 
   recorder.start(250);
@@ -763,8 +781,10 @@ export async function renderVerticalShortVideo(params: {
         ? Math.max(0, activeVideoEl.duration - 0.1)
         : startTarget;
     activeVideoEl.currentTime = Math.max(0, Math.min(maxDur, startTarget));
-    activeVideoEl.playbackRate = clip.copyrightAudioMode === 'tempo-shift' ? 1.04 : 1.0;
-    if (!capturedRealAudio) activeVideoEl.muted = true;
+    activeVideoEl.playbackRate = playbackRate;
+    if (!capturedRealAudio || clip.copyrightAudioMode === 'safe-muted') {
+      activeVideoEl.muted = true;
+    }
     await activeVideoEl.play().catch(() => {
       throw new Error('Playback failed. Check the original file and allow video playback before retrying.');
     });
@@ -776,13 +796,13 @@ export async function renderVerticalShortVideo(params: {
     const loopStart = Date.now();
     let lastReportedBucket = -1;
     let lastCutId = firstCut.cut?.id || '';
-    const maxWallMs = renderDurationSec * 1000 + 8000;
+    const maxWallMs = outputDurationSec * 1000 + 8000;
 
     while (true) {
       throwIfAborted();
       const elapsedMs = Date.now() - loopStart;
       const t = elapsedMs / 1000;
-      if (t >= renderDurationSec || Date.now() - renderStartedAt > maxWallMs) break;
+      if (t >= outputDurationSec || Date.now() - renderStartedAt > maxWallMs) break;
 
       const cutInfo = drawCompositeFrame(t);
       updateLiveDucking(t, cutInfo.sourceOffsetSec);
@@ -799,7 +819,7 @@ export async function renderVerticalShortVideo(params: {
       const bucket = Math.floor(t * 4);
       if (bucket !== lastReportedBucket) {
         lastReportedBucket = bucket;
-        const pct = Math.min(99, Math.max(1, Math.round((t / renderDurationSec) * 100)));
+        const pct = Math.min(99, Math.max(1, Math.round((t / Math.max(0.1, outputDurationSec)) * 100)));
         const activeLabel = cutInfo.cut?.label ? ` · ${cutInfo.cut.label}` : '';
         onProgress?.(
           `Step 1/3 · Rendering real 9:16 video${capturedRealAudio || hasMusicBed ? ' + ducked audio' : ''} (${pct}%)...`
@@ -808,9 +828,9 @@ export async function renderVerticalShortVideo(params: {
           phase: 'rendering',
           phasePercent: pct,
           stageLabel: `Rendering 9:16 video${capturedRealAudio || hasMusicBed ? ' + ducked audio' : ''}`,
-          detailText: `Capturing frame ${Math.min(renderDurationSec, t).toFixed(1)}s / ${renderDurationSec.toFixed(1)}s${activeLabel}`,
-          clipCurrentSec: Math.min(renderDurationSec, t),
-          clipDurationSec: renderDurationSec,
+          detailText: `Capturing frame ${Math.min(outputDurationSec, t).toFixed(1)}s / ${outputDurationSec.toFixed(1)}s${activeLabel}`,
+          clipCurrentSec: Math.min(outputDurationSec, t),
+          clipDurationSec: outputDurationSec,
         });
       }
 
@@ -855,6 +875,14 @@ export async function renderVerticalShortVideo(params: {
         // ignore
       }
     }
+    if (keepAliveOsc) {
+      try {
+        keepAliveOsc.stop();
+        keepAliveOsc.disconnect();
+      } catch {
+        // ignore
+      }
+    }
     for (const track of combinedStream.getTracks()) {
       try {
         track.stop();
@@ -890,20 +918,20 @@ export async function renderVerticalShortVideo(params: {
     phasePercent: 100,
     stageLabel: 'Captured all 9:16 video frames',
     detailText: 'Handing off to H.264 MP4 encoder…',
-    clipCurrentSec: renderDurationSec,
-    clipDurationSec: renderDurationSec,
+    clipCurrentSec: outputDurationSec,
+    clipDurationSec: outputDurationSec,
   });
 
   const finalVideo = params.skipMp4Transcode
     ? { blob: rawBlob, mimeType: baseMime }
-    : await transcodeVideoToMp4(rawBlob, onProgress, onProgressEvent, signal);
+    : await transcodeVideoToMp4(rawBlob, onProgress, onProgressEvent, signal, params.onWarning);
 
   throwIfAborted();
 
   return {
     blob: finalVideo.blob,
     mimeType: finalVideo.mimeType,
-    durationSec: renderDurationSec,
+    durationSec: outputDurationSec,
     sourceKind: 'real-mp4',
   };
 }

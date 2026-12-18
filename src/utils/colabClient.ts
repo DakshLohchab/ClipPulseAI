@@ -302,8 +302,10 @@ export async function tryRenderClipViaColabGpu(params: {
     }
   }
 
-  // Need either a Drive file ID readable by Colab OR a local source blob within relay limits
-  if (!params.driveSourceFileId && !localSourceBlob) {
+  const colabCanReadDriveDirectly = Boolean(params.driveSourceFileId && status.worker.driveMounted);
+
+  // Need either a mounted-Drive file ID readable by Colab OR a local source blob within relay limits
+  if (!colabCanReadDriveDirectly && !localSourceBlob) {
     return null;
   }
 
@@ -330,9 +332,10 @@ export async function tryRenderClipViaColabGpu(params: {
     body: JSON.stringify({
       clip: params.clip,
       projectId: params.project?.id || params.clip.projectId,
+      youtubeUrl: params.project?.youtubeUrl,
       driveSourceFileId: params.driveSourceFileId,
       driveSourceFileName: params.driveSourceFileName,
-      expectSourceUpload: Boolean(localSourceBlob && !params.driveSourceFileId),
+      expectSourceUpload: !colabCanReadDriveDirectly,
     }),
   });
   const createJson = (await createRes.json().catch(() => ({}))) as {
@@ -346,7 +349,7 @@ export async function tryRenderClipViaColabGpu(params: {
   const jobId = createJson.job.jobId;
 
   try {
-    if (localSourceBlob && !params.driveSourceFileId) {
+    if (localSourceBlob && !colabCanReadDriveDirectly) {
       await uploadSourceBinaryWithProgress(
         jobId,
         pairingToken,

@@ -46,13 +46,24 @@ interface DriveAssetsViewProps {
   onConnectDrive: () => Promise<void>;
   onConnectYouTube: () => Promise<void>;
   onRequestSaveToDrive: (fileName: string, content: string, mimeType: string) => Promise<void>;
-  onRequestSaveVideoToDrive: (fileName: string, blob: Blob, mimeType?: string) => Promise<void>;
+  onRequestSaveVideoToDrive: (
+    fileName: string,
+    blob: Blob,
+    mimeType?: string,
+    afterSave?: (savedFile: DriveFileItem) => Promise<void>,
+    options?: {
+      signal?: AbortSignal;
+      onProgress?: (info: { percent: number; loadedBytes: number; totalBytes: number }) => void;
+    }
+  ) => Promise<DriveFileItem | null | void>;
   onPublishClipThroughDrive?: (
     clip: GeneratedClip,
     options: {
       privacyStatus: PrivacyStatus;
       publishNow: boolean;
       sourceVideoUrl?: string | null;
+      driveSourceFileId?: string;
+      driveSourceFileName?: string;
       hasUploadedVideo?: boolean;
       autoSaveToDrive?: boolean;
       stayInStudio?: boolean;
@@ -72,6 +83,30 @@ interface DriveAssetsViewProps {
     fileSizeBytes?: number;
     mimeType?: string;
   } | void>;
+  onBatchUploadAllClips?: (
+    projectId: string,
+    options: {
+      privacyStatus: PrivacyStatus;
+      scheduledFor?: string;
+      sourceVideoUrl?: string | null;
+      driveSourceFileId?: string;
+      driveSourceFileName?: string;
+      hasUploadedVideo?: boolean;
+      uploadedVideoEl?: HTMLVideoElement | null;
+      signal?: AbortSignal;
+      onClipProgress?: (info: {
+        index: number;
+        total: number;
+        clip: GeneratedClip;
+        stage?: string;
+        progressEvent?: RenderProgressEvent;
+      }) => void;
+    }
+  ) => Promise<{
+    total: number;
+    succeeded: number;
+    failed: Array<{ clipId: string; clipTitle: string; error: string }>;
+  }>;
   onLoadVideoToStudio: (file: DriveFileItem, clip?: GeneratedClip) => Promise<void>;
   onUploadDriveVideoToYouTube: (
     file: DriveFileItem,
@@ -130,6 +165,7 @@ export const DriveAssetsView: React.FC<DriveAssetsViewProps> = ({
   onRequestSaveToDrive,
   onRequestSaveVideoToDrive,
   onPublishClipThroughDrive,
+  onBatchUploadAllClips,
   onLoadVideoToStudio,
   onUploadDriveVideoToYouTube,
   onRequestDeleteFromDrive,
@@ -138,6 +174,7 @@ export const DriveAssetsView: React.FC<DriveAssetsViewProps> = ({
   const driveLocalFileRef = React.useRef<HTMLInputElement | null>(null);
   const fileListSectionRef = React.useRef<HTMLDivElement | null>(null);
   const lastDriveActionRef = React.useRef<'save-drive' | 'auto-drive-youtube' | null>(null);
+  const activeBatchClipIndexRef = React.useRef<number>(-1);
   const [files, setFiles] = useState<DriveFileItem[]>([]);
   const [isLoading, setIsLoading] = useState(false);
   const [error, setError] = useState<string | null>(null);
@@ -249,6 +286,9 @@ export const DriveAssetsView: React.FC<DriveAssetsViewProps> = ({
   const selectedClip = clips.find((c) => c.id === selectedClipId) || clips[0];
   const selectedProject =
     selectedClip ? projects.find((p) => p.id === selectedClip.projectId) || null : null;
+  const selectedProjectClips = selectedProject
+    ? clips.filter((c) => c.projectId === selectedProject.id)
+    : [];
 
   const handleExportSelectedClip = async () => {
     if (!selectedClip) return;
@@ -321,20 +361,47 @@ export const DriveAssetsView: React.FC<DriveAssetsViewProps> = ({
         .replace(/[^a-z0-9]+/gi, '_')
         .replace(/^_|_$/g, '')
         .slice(0, 36);
+      const fileName = `ClipPulse_${safeSlug || selectedClip.id}.${ext}`;
       pushRenderEvent({
         phase: 'saving-drive',
-        phasePercent: 25,
-        stageLabel: 'Ready to save MP4 to Google Drive',
-        detailText: 'Confirm in dialog to save to your Drive.',
+        phasePercent: 4,
+        stageLabel: 'Confirm save to Google Drive…',
+        detailText: `Ready to save "${fileName}" (${(rendered.blob.size / (1024 * 1024)).toFixed(2)} MB) to Drive.`,
         bytesUploaded: 0,
         bytesTotal: rendered.blob.size,
       });
-      setRenderModalSnapshot(null);
-      await onRequestSaveVideoToDrive(
-        `ClipPulse_${safeSlug || selectedClip.id}.${ext}`,
+      const savedFile = await onRequestSaveVideoToDrive(
+        fileName,
         rendered.blob,
-        rendered.mimeType
+        rendered.mimeType,
+        undefined,
+        {
+          signal: ctrl.signal,
+          onProgress: ({ percent, loadedBytes, totalBytes }) => {
+            setRenderStage(`Saving MP4 to Google Drive (${percent}%)...`);
+            pushRenderEvent({
+              phase: 'saving-drive',
+              phasePercent: percent,
+              stageLabel: `Saving MP4 to Google Drive (${percent}%)`,
+              detailText: `Uploading "${fileName}" to your Google Drive`,
+              bytesUploaded: loadedBytes,
+              bytesTotal: totalBytes,
+            });
+          },
+        }
       );
+      if (savedFile && typeof savedFile === 'object') {
+        completeRenderModal({
+          stageLabel: 'Saved MP4 to Google Drive',
+          detailText: `Saved "${savedFile.name || fileName}" to Google Drive.`,
+          driveFileUrl: savedFile.webViewLink,
+          driveFileName: savedFile.name || fileName,
+          fileSizeBytes: rendered.blob.size,
+          mimeType: rendered.mimeType,
+        });
+      } else {
+        setRenderModalSnapshot(null);
+      }
     } catch (err) {
       if (err instanceof DOMException && err.name === 'AbortError') return;
       const msg = err instanceof Error ? err.message : 'Failed to render & save MP4 to Google Drive.';
@@ -353,7 +420,8 @@ export const DriveAssetsView: React.FC<DriveAssetsViewProps> = ({
       return;
     }
     lastDriveActionRef.current = 'auto-drive-youtube';
-    const srcUrl = overrideSourceUrl || projectSourceVideos?.[selectedClip.projectId]?.url || null;
+    const attachedEntry = projectSourceVideos?.[selectedClip.projectId];
+    const srcUrl = overrideSourceUrl || attachedEntry?.url || null;
     if (!srcUrl) {
       setSourceGateMessage(SOURCE_REQUIRED);
       setError(null);
@@ -371,6 +439,8 @@ export const DriveAssetsView: React.FC<DriveAssetsViewProps> = ({
         privacyStatus: uploadPrivacy,
         publishNow: true,
         sourceVideoUrl: srcUrl,
+        driveSourceFileId: attachedEntry?.driveFileId,
+        driveSourceFileName: attachedEntry?.fileName,
         hasUploadedVideo: true,
         autoSaveToDrive: true,
         stayInStudio: true,
@@ -409,13 +479,85 @@ export const DriveAssetsView: React.FC<DriveAssetsViewProps> = ({
     }
   };
 
+  const handleBatchUploadProjectToYouTube = async () => {
+    if (!selectedProject || !onBatchUploadAllClips || selectedProjectClips.length === 0) return;
+    if (!hasYouTubeToken) {
+      setError('Connect your YouTube channel first to batch-upload Shorts to YouTube.');
+      return;
+    }
+    const attachedEntry = projectSourceVideos?.[selectedProject.id];
+    const srcUrl = attachedEntry?.url || null;
+    if (!srcUrl) {
+      setSourceGateMessage(SOURCE_REQUIRED);
+      setError(null);
+      return;
+    }
+
+    const total = selectedProjectClips.length;
+    const ctrl = startRenderModal('auto-drive-youtube', `Clip 1/${total} · ${selectedProjectClips[0].title}`);
+    activeBatchClipIndexRef.current = 0;
+    setIsRenderingMp4(true);
+    setError(null);
+    setSourceGateMessage(null);
+    setUploadedResult(null);
+    setRenderStage(`Batch rendering & uploading all ${total} Shorts...`);
+    try {
+      const res = await onBatchUploadAllClips(selectedProject.id, {
+        privacyStatus: uploadPrivacy,
+        sourceVideoUrl: srcUrl,
+        driveSourceFileId: attachedEntry?.driveFileId,
+        driveSourceFileName: attachedEntry?.fileName,
+        hasUploadedVideo: true,
+        signal: ctrl.signal,
+        onClipProgress: ({ index, total: batchTotal, clip, stage, progressEvent }) => {
+          if (stage) setRenderStage(stage);
+          const isNewClip = activeBatchClipIndexRef.current !== index;
+          activeBatchClipIndexRef.current = index;
+          setRenderModalSnapshot((prev) => {
+            if (!prev) return prev;
+            const labeledPrev: RenderProgressSnapshot = {
+              ...prev,
+              clipTitle: `Clip ${index + 1}/${batchTotal} · ${clip.title}`,
+            };
+            if (!progressEvent) return labeledPrev;
+            return applyRenderProgressEvent(
+              labeledPrev,
+              isNewClip ? { ...progressEvent, resetMonotonic: true } : progressEvent
+            );
+          });
+        },
+      });
+      if (res.failed.length > 0) {
+        const msg = `Uploaded ${res.succeeded}/${res.total} Shorts. Failed: ${res.failed
+          .map((f) => `${f.clipTitle} (${f.error})`)
+          .join('; ')}`;
+        failRenderModal(msg);
+        setError(msg);
+      } else {
+        completeRenderModal({
+          stageLabel: `Uploaded all ${res.total} Shorts (${res.succeeded}/${res.total})`,
+          detailText: 'All project clips rendered to MP4, saved to Drive, and uploaded to YouTube.',
+        });
+      }
+    } catch (err) {
+      if (err instanceof DOMException && err.name === 'AbortError') return;
+      const msg = err instanceof Error ? err.message : 'Batch upload failed.';
+      failRenderModal(msg);
+      setError(msg);
+    } finally {
+      activeBatchClipIndexRef.current = -1;
+      setRenderStage(null);
+      setIsRenderingMp4(false);
+    }
+  };
+
   const handleUploadFileToYouTube = async (file: DriveFileItem) => {
-    const ctrl = startRenderModal('youtube-publish', selectedClip?.title || file.name);
+    const ctrl = startRenderModal('drive-to-youtube-direct', selectedClip?.title || file.name);
     pushRenderEvent({
       phase: 'preparing',
       phasePercent: 30,
       stageLabel: `Preparing "${file.name}" from Google Drive…`,
-      detailText: 'Fetching rendered MP4 for direct YouTube resumable upload.',
+      detailText: 'Streaming rendered MP4 directly from Drive to YouTube.',
     });
     setActiveFileActionId(file.id);
     setError(null);
@@ -627,6 +769,17 @@ export const DriveAssetsView: React.FC<DriveAssetsViewProps> = ({
                   >
                     <CloudUpload className="w-3.5 h-3.5" />
                     <span>Drive → YouTube</span>
+                  </button>
+                )}
+                {onBatchUploadAllClips && hasYouTubeToken && selectedProjectClips.length > 1 && (
+                  <button
+                    type="button"
+                    disabled={isRenderingMp4}
+                    onClick={() => void handleBatchUploadProjectToYouTube()}
+                    className="h-10 px-3.5 rounded-lg bg-emerald-700 hover:bg-emerald-600 text-white text-xs font-semibold inline-flex items-center justify-center gap-1.5 whitespace-nowrap cursor-pointer disabled:opacity-50"
+                  >
+                    <CloudUpload className="w-3.5 h-3.5" />
+                    <span>Upload All ({selectedProjectClips.length})</span>
                   </button>
                 )}
                 <button

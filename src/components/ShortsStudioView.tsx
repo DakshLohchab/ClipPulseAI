@@ -115,6 +115,30 @@ interface ShortsStudioViewProps {
   onUpdateClip: (clip: GeneratedClip) => Promise<void>;
   onApplyStyleToAll?: (clip: GeneratedClip) => Promise<void>;
   onQueueAllProjectClips?: (projectId: string, privacyStatus: PrivacyStatus) => Promise<void>;
+  onBatchUploadAllClips?: (
+    projectId: string,
+    options: {
+      privacyStatus: PrivacyStatus;
+      scheduledFor?: string;
+      sourceVideoUrl?: string | null;
+      driveSourceFileId?: string;
+      driveSourceFileName?: string;
+      hasUploadedVideo?: boolean;
+      uploadedVideoEl?: HTMLVideoElement | null;
+      signal?: AbortSignal;
+      onClipProgress?: (info: {
+        index: number;
+        total: number;
+        clip: GeneratedClip;
+        stage?: string;
+        progressEvent?: RenderProgressEvent;
+      }) => void;
+    }
+  ) => Promise<{
+    total: number;
+    succeeded: number;
+    failed: Array<{ clipId: string; clipTitle: string; error: string }>;
+  }>;
   onScheduleClip: (
     clip: GeneratedClip,
     options: {
@@ -123,6 +147,8 @@ interface ShortsStudioViewProps {
       publishNow: boolean;
       uploadedVideoEl?: HTMLVideoElement | null;
       sourceVideoUrl?: string | null;
+      driveSourceFileId?: string;
+      driveSourceFileName?: string;
       hasUploadedVideo?: boolean;
       videoStartsAtClipStart?: boolean;
       preRenderedVideo?: { blob: Blob; mimeType: string } | null;
@@ -149,8 +175,12 @@ interface ShortsStudioViewProps {
     fileName: string,
     blob: Blob,
     mimeType?: string,
-    afterSave?: (savedFile: DriveFileItem) => Promise<void>
-  ) => Promise<void>;
+    afterSave?: (savedFile: DriveFileItem) => Promise<void>,
+    options?: {
+      signal?: AbortSignal;
+      onProgress?: (info: { percent: number; loadedBytes: number; totalBytes: number }) => void;
+    }
+  ) => Promise<DriveFileItem | null | void>;
   onLoadDriveVideoToStudio: (file: DriveFileItem) => Promise<void>;
   onUploadDriveFileToYouTube: (
     file: DriveFileItem,
@@ -216,7 +246,7 @@ function downloadBlob(content: string, fileName: string, mimeType: string) {
   a.href = url;
   a.download = fileName;
   a.click();
-  URL.revokeObjectURL(url);
+  window.setTimeout(() => URL.revokeObjectURL(url), 1000);
 }
 
 export const ShortsStudioView: React.FC<ShortsStudioViewProps> = ({
@@ -241,6 +271,7 @@ export const ShortsStudioView: React.FC<ShortsStudioViewProps> = ({
   onUpdateClip,
   onApplyStyleToAll,
   onQueueAllProjectClips,
+  onBatchUploadAllClips,
   onScheduleClip,
   onSaveExportToDrive,
   onSaveVideoToDrive,
@@ -260,6 +291,8 @@ export const ShortsStudioView: React.FC<ShortsStudioViewProps> = ({
 
   // Local editor draft state (persisted on Save / Regenerate / Schedule to avoid keystroke Firestore writes)
   const [draft, setDraft] = useState<GeneratedClip | null>(activeClip);
+  const draftRef = useRef<GeneratedClip | null>(draft);
+  draftRef.current = draft;
   const [isPlaying, setIsPlaying] = useState(true);
   const [currentTime, setCurrentTime] = useState(0);
   const [safeZoneMode, setSafeZoneMode] = useState<'none' | 'youtube' | 'reels'>('youtube');
@@ -361,6 +394,38 @@ export const ShortsStudioView: React.FC<ShortsStudioViewProps> = ({
     }
   }, [activeClip?.id]);
 
+  // Sync server-driven status/metadata updates when the same clip completes publishing
+  useEffect(() => {
+    if (!activeClip) return;
+    setDraft((prev) => {
+      if (!prev || prev.id !== activeClip.id) return activeClip;
+      if (
+        prev.status === activeClip.status &&
+        prev.youtubeShortId === activeClip.youtubeShortId &&
+        prev.sandboxMode === activeClip.sandboxMode &&
+        prev.scheduledFor === activeClip.scheduledFor &&
+        prev.privacyStatus === activeClip.privacyStatus
+      ) {
+        return prev;
+      }
+      return {
+        ...prev,
+        status: activeClip.status,
+        youtubeShortId: activeClip.youtubeShortId,
+        sandboxMode: activeClip.sandboxMode,
+        scheduledFor: activeClip.scheduledFor,
+        privacyStatus: activeClip.privacyStatus,
+      };
+    });
+  }, [
+    activeClip?.id,
+    activeClip?.status,
+    activeClip?.youtubeShortId,
+    activeClip?.sandboxMode,
+    activeClip?.scheduledFor,
+    activeClip?.privacyStatus,
+  ]);
+
   useEffect(() => {
     setPreviewSource('studio');
     setRealVideoGate(null);
@@ -402,6 +467,8 @@ export const ShortsStudioView: React.FC<ShortsStudioViewProps> = ({
 
   const [isApplyingAll, setIsApplyingAll] = useState(false);
   const [isQueueingAll, setIsQueueingAll] = useState(false);
+  const [isBatchUploading, setIsBatchUploading] = useState(false);
+  const activeBatchClipIndexRef = useRef<number>(-1);
 
   const activeCuts = useMemo(
     () => (draft ? buildDefaultCutList(draft) : []),
@@ -484,6 +551,8 @@ export const ShortsStudioView: React.FC<ShortsStudioViewProps> = ({
     setIsExportingVideo(false);
     setIsSavingMp4ToDrive(false);
     setIsPublishing(false);
+    setIsBatchUploading(false);
+    activeBatchClipIndexRef.current = -1;
     setStatusMessage('Render cancelled.');
   };
 
@@ -512,8 +581,14 @@ export const ShortsStudioView: React.FC<ShortsStudioViewProps> = ({
   useEffect(() => {
     if (!isUsingYouTubeEmbed || !draft) return;
     const handleMessage = (event: MessageEvent) => {
-      if (typeof event.origin === 'string' && !/youtube(-nocookie)?\.com$/i.test(new URL(event.origin).hostname)) {
-        return;
+      if (typeof event.origin === 'string' && event.origin) {
+        try {
+          if (!/youtube(-nocookie)?\.com$/i.test(new URL(event.origin).hostname)) {
+            return;
+          }
+        } catch {
+          return;
+        }
       }
       let payload: { event?: string; info?: unknown } | null = null;
       if (typeof event.data === 'string') {
@@ -847,17 +922,19 @@ export const ShortsStudioView: React.FC<ShortsStudioViewProps> = ({
 
   const handleAuditionTrack = (trackId: BackgroundMusicTrackId) => {
     if (!draft) return;
-    setDraft({ ...draft, backgroundMusicTrackId: trackId });
+    if (auditionTimerRef.current !== null) {
+      window.clearTimeout(auditionTimerRef.current);
+      auditionTimerRef.current = null;
+    }
+    setDraft((prev) => (prev ? { ...prev, backgroundMusicTrackId: trackId } : prev));
     if (trackId === 'none' || auditioningTrackId === trackId) {
       setAuditioningTrackId(null);
       stopMusicPlayback();
       return;
     }
     setAuditioningTrackId(trackId);
-    if (auditionTimerRef.current !== null) {
-      window.clearTimeout(auditionTimerRef.current);
-    }
     auditionTimerRef.current = window.setTimeout(() => {
+      auditionTimerRef.current = null;
       setAuditioningTrackId(null);
     }, 8000);
   };
@@ -930,6 +1007,8 @@ export const ShortsStudioView: React.FC<ShortsStudioViewProps> = ({
   };
 
   const handleRegenerateHook = async () => {
+    const requestClip = draft;
+    if (!requestClip) return;
     setIsRegenerating(true);
     setErrorMessage(null);
     setStatusMessage(null);
@@ -938,9 +1017,9 @@ export const ShortsStudioView: React.FC<ShortsStudioViewProps> = ({
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
-          title: draft.title,
-          description: draft.description,
-          hookOverlay: draft.hookOverlay,
+          title: requestClip.title,
+          description: requestClip.description,
+          hookOverlay: requestClip.hookOverlay,
           nicheTone: activeProject.nicheTone,
           brandVoicePrompt,
         }),
@@ -949,15 +1028,16 @@ export const ShortsStudioView: React.FC<ShortsStudioViewProps> = ({
       if (!res.ok) {
         throw new Error(data.error || 'Failed to regenerate metadata.');
       }
-      const updated: GeneratedClip = {
-        ...draft,
-        title: data.title || draft.title,
-        description: data.description || draft.description,
-        hookOverlay: data.hookOverlay || draft.hookOverlay,
-        hashtags: Array.isArray(data.hashtags) ? data.hashtags : draft.hashtags,
-      };
-      setDraft(updated);
-      await onUpdateClip(updated);
+      const mergeHookFields = (prev: GeneratedClip): GeneratedClip => ({
+        ...prev,
+        title: data.title || prev.title,
+        description: data.description || prev.description,
+        hookOverlay: data.hookOverlay || prev.hookOverlay,
+        hashtags: Array.isArray(data.hashtags) ? data.hashtags : prev.hashtags,
+      });
+      setDraft((prev) => (prev ? mergeHookFields(prev) : prev));
+      const latestForSave = mergeHookFields(draftRef.current || requestClip);
+      await onUpdateClip(latestForSave);
       setStatusMessage('Refreshed hook and SEO metadata via Gemini 3.5 Flash Lite.');
     } catch (err) {
       setErrorMessage(err instanceof Error ? err.message : 'AI hook regeneration failed.');
@@ -1018,23 +1098,24 @@ export const ShortsStudioView: React.FC<ShortsStudioViewProps> = ({
       }
 
       const firstKf = data.keyframes[0];
-      const nextMode: CropFramingMode =
-        draft.cropMode === 'center-fill' || draft.cropMode === 'split-commentary'
-          ? draft.cropMode
-          : data.recommendedCropMode || draft.cropMode || 'center-fill';
-
-      const updated: GeneratedClip = {
-        ...draft,
-        cropMode: nextMode,
-        cropFocalX: firstKf?.focalX ?? draft.cropFocalX ?? 50,
-        cropFocalY: firstKf?.focalY ?? draft.cropFocalY ?? 42,
-        cropKeyframes: data.keyframes,
-        aiSpotlightTracking: true,
-        aiSpotlightSummary: data.sceneSummary || 'Dynamic speaker tracking active.',
-      };
-
-      setDraft(updated);
-      saveClipStudioPrefs(updated);
+      setDraft((prev) => {
+        if (!prev) return prev;
+        const nextMode: CropFramingMode =
+          prev.cropMode === 'center-fill' || prev.cropMode === 'split-commentary'
+            ? prev.cropMode
+            : data.recommendedCropMode || prev.cropMode || 'center-fill';
+        const updated: GeneratedClip = {
+          ...prev,
+          cropMode: nextMode,
+          cropFocalX: firstKf?.focalX ?? prev.cropFocalX ?? 50,
+          cropFocalY: firstKf?.focalY ?? prev.cropFocalY ?? 42,
+          cropKeyframes: data.keyframes,
+          aiSpotlightTracking: true,
+          aiSpotlightSummary: data.sceneSummary || 'Dynamic speaker tracking active.',
+        };
+        saveClipStudioPrefs(updated);
+        return updated;
+      });
       setSpotlightHint({
         recommendedCropMode: data.recommendedCropMode || 'center-fill',
         modelUsed: data.modelUsed || 'gemini-4-hydrogen',
@@ -1146,7 +1227,7 @@ export const ShortsStudioView: React.FC<ShortsStudioViewProps> = ({
       a.href = dlUrl;
       a.download = fileName;
       a.click();
-      URL.revokeObjectURL(dlUrl);
+      window.setTimeout(() => URL.revokeObjectURL(dlUrl), 1000);
       setPublishProgress(null);
       const formatLabel = rendered.mimeType.includes('mp4') ? 'MP4' : 'WebM';
       completeRenderModal({
@@ -1208,6 +1289,8 @@ export const ShortsStudioView: React.FC<ShortsStudioViewProps> = ({
           publishNow: true,
           uploadedVideoEl: uploadedVideoRef.current,
           sourceVideoUrl: uploadedVideoUrl || undefined,
+          driveSourceFileId: attached?.driveFileId,
+          driveSourceFileName: attached?.fileName,
           hasUploadedVideo: hasDirectMp4Source,
           autoSaveToDrive: true,
           stayInStudio: true,
@@ -1279,17 +1362,50 @@ export const ShortsStudioView: React.FC<ShortsStudioViewProps> = ({
       });
 
       const fileName = makeSafeMp4Name(rendered.mimeType);
-      setPublishProgress(null);
       pushRenderEvent({
         phase: 'saving-drive',
-        phasePercent: 25,
-        stageLabel: 'Ready to save MP4 to Google Drive',
-        detailText: 'Confirm in dialog to save to your Drive.',
+        phasePercent: 4,
+        stageLabel: 'Confirm save to Google Drive…',
+        detailText: `Ready to save "${fileName}" (${(rendered.blob.size / (1024 * 1024)).toFixed(2)} MB) to Google Drive.`,
         bytesUploaded: 0,
         bytesTotal: rendered.blob.size,
       });
-      setRenderModalSnapshot(null);
-      await onSaveVideoToDrive(fileName, rendered.blob, rendered.mimeType);
+      const savedFile = await onSaveVideoToDrive(
+        fileName,
+        rendered.blob,
+        rendered.mimeType,
+        undefined,
+        {
+          signal: ctrl.signal,
+          onProgress: ({ percent, loadedBytes, totalBytes }) => {
+            const stage = `Saving MP4 to Google Drive (${percent}%)...`;
+            setPublishProgress(stage);
+            setStatusMessage(stage);
+            pushRenderEvent({
+              phase: 'saving-drive',
+              phasePercent: percent,
+              stageLabel: `Saving MP4 to Google Drive (${percent}%)`,
+              detailText: `Uploading "${fileName}" to your Google Drive`,
+              bytesUploaded: loadedBytes,
+              bytesTotal: totalBytes,
+            });
+          },
+        }
+      );
+      setPublishProgress(null);
+      if (savedFile && typeof savedFile === 'object') {
+        completeRenderModal({
+          stageLabel: 'Saved MP4 to Google Drive',
+          detailText: `Saved "${savedFile.name || fileName}" cleanly to Google Drive.`,
+          driveFileUrl: savedFile.webViewLink,
+          driveFileName: savedFile.name || fileName,
+          fileSizeBytes: rendered.blob.size,
+          mimeType: rendered.mimeType,
+        });
+        setStatusMessage(`Saved "${savedFile.name || fileName}" to Google Drive.`);
+      } else {
+        setRenderModalSnapshot(null);
+      }
     } catch (err) {
       if (err instanceof DOMException && err.name === 'AbortError') return;
       const msg = err instanceof Error ? err.message : 'Failed to prepare MP4 for Google Drive.';
@@ -1312,6 +1428,18 @@ export const ShortsStudioView: React.FC<ShortsStudioViewProps> = ({
       return;
     }
 
+    let scheduledIso: string | undefined;
+    if (!publishNow) {
+      const parsedMs = Date.parse(scheduleDateTime);
+      if (!Number.isFinite(parsedMs)) {
+        const msg = 'Select a valid future date and time before scheduling.';
+        setErrorMessage(msg);
+        setPublishError(msg);
+        return;
+      }
+      scheduledIso = new Date(parsedMs).toISOString();
+    }
+
     const workflow: RenderWorkflowKind = driveAccessToken ? 'auto-drive-youtube' : 'youtube-publish';
     const ctrl = hasYouTubeToken ? startRenderModal(workflow, draft.title) : null;
     setIsPublishing(true);
@@ -1329,10 +1457,12 @@ export const ShortsStudioView: React.FC<ShortsStudioViewProps> = ({
     try {
       const result = await onScheduleClip(draft, {
         privacyStatus: publishPrivacy,
-        scheduledFor: publishNow ? undefined : new Date(scheduleDateTime).toISOString(),
+        scheduledFor: scheduledIso,
         publishNow,
         uploadedVideoEl: uploadedVideoRef.current,
         sourceVideoUrl: uploadedVideoUrl || undefined,
+        driveSourceFileId: attached?.driveFileId,
+        driveSourceFileName: attached?.fileName,
         hasUploadedVideo: hasDirectMp4Source,
         autoSaveToDrive: Boolean(driveAccessToken),
         stayInStudio: true,
@@ -1384,6 +1514,88 @@ export const ShortsStudioView: React.FC<ShortsStudioViewProps> = ({
       setPublishError(msg);
     } finally {
       setPublishProgress(null);
+      setIsPublishing(false);
+    }
+  };
+
+  const handleBatchUploadAll = async () => {
+    if (!onBatchUploadAllClips || !activeProject || projectClips.length === 0) return;
+    if (hasYouTubeToken && !hasDirectMp4Source) {
+      setRealVideoGate({
+        action: 'publish',
+        message: sourceIssue || SOURCE_REQUIRED,
+      });
+      return;
+    }
+
+    const total = projectClips.length;
+    const workflow: RenderWorkflowKind = driveAccessToken ? 'auto-drive-youtube' : 'youtube-publish';
+    const ctrl = startRenderModal(workflow, `Clip 1/${total} · ${projectClips[0].title}`);
+    activeBatchClipIndexRef.current = 0;
+    setIsBatchUploading(true);
+    setIsPublishing(true);
+    setErrorMessage(null);
+    setPublishError(null);
+    setRealVideoGate(null);
+    setPublishProgress(`Preparing batch upload for all ${total} Shorts...`);
+
+    try {
+      const res = await onBatchUploadAllClips(activeProject.id, {
+        privacyStatus: publishPrivacy,
+        sourceVideoUrl: uploadedVideoUrl || undefined,
+        driveSourceFileId: attached?.driveFileId,
+        driveSourceFileName: attached?.fileName,
+        hasUploadedVideo: hasDirectMp4Source,
+        uploadedVideoEl: uploadedVideoRef.current,
+        signal: ctrl.signal,
+        onClipProgress: ({ index, total: batchTotal, clip, stage, progressEvent }) => {
+          if (stage) {
+            setPublishProgress(stage);
+            setStatusMessage(stage);
+          }
+          const isNewClip = activeBatchClipIndexRef.current !== index;
+          activeBatchClipIndexRef.current = index;
+          setRenderModalSnapshot((prev) => {
+            if (!prev) return prev;
+            const labeledPrev: RenderProgressSnapshot = {
+              ...prev,
+              clipTitle: `Clip ${index + 1}/${batchTotal} · ${clip.title}`,
+            };
+            if (!progressEvent) return labeledPrev;
+            return applyRenderProgressEvent(
+              labeledPrev,
+              isNewClip ? { ...progressEvent, resetMonotonic: true } : progressEvent
+            );
+          });
+        },
+      });
+
+      if (res.failed.length > 0) {
+        const failureSummary = `Uploaded ${res.succeeded}/${res.total} Shorts. Failed: ${res.failed
+          .map((f) => `${f.clipTitle} (${f.error})`)
+          .join('; ')}`;
+        failRenderModal(failureSummary);
+        setErrorMessage(failureSummary);
+        setPublishError(failureSummary);
+      } else {
+        completeRenderModal({
+          stageLabel: `Uploaded all ${res.total} Shorts (${res.succeeded}/${res.total})`,
+          detailText: driveAccessToken
+            ? 'All clips rendered to 9:16 MP4, archived to Google Drive, and uploaded to YouTube.'
+            : 'All clips processed and uploaded cleanly without leaving Shorts Studio.',
+        });
+        setStatusMessage(`Uploaded all ${res.total} Shorts cleanly.`);
+      }
+    } catch (err) {
+      if (err instanceof DOMException && err.name === 'AbortError') return;
+      const msg = err instanceof Error ? err.message : 'Batch upload failed.';
+      failRenderModal(msg);
+      setErrorMessage(msg);
+      setPublishError(msg);
+    } finally {
+      activeBatchClipIndexRef.current = -1;
+      setPublishProgress(null);
+      setIsBatchUploading(false);
       setIsPublishing(false);
     }
   };
@@ -1503,7 +1715,7 @@ export const ShortsStudioView: React.FC<ShortsStudioViewProps> = ({
           {onQueueAllProjectClips && projectClips.length > 1 && (
             <button
               type="button"
-              disabled={isQueueingAll || (hasYouTubeToken && !hasDirectMp4Source)}
+              disabled={isQueueingAll || isBatchUploading || (hasYouTubeToken && !hasDirectMp4Source)}
               onClick={async () => {
                 setIsQueueingAll(true);
                 try {
@@ -1516,6 +1728,19 @@ export const ShortsStudioView: React.FC<ShortsStudioViewProps> = ({
             >
               {isQueueingAll ? <Loader2 className="w-3.5 h-3.5 animate-spin" /> : <Layers className="w-3.5 h-3.5" />}
               <span>Queue All ({projectClips.length})</span>
+            </button>
+          )}
+
+          {onBatchUploadAllClips && projectClips.length > 1 && (
+            <button
+              type="button"
+              data-testid="upload-all-clips-btn"
+              disabled={isBatchUploading || isQueueingAll || isPublishing || isExportingVideo || isSavingMp4ToDrive}
+              onClick={() => void handleBatchUploadAll()}
+              className="h-9 px-3 rounded-lg bg-violet-600 hover:bg-violet-500 text-xs font-semibold text-white inline-flex items-center gap-1.5 transition-colors whitespace-nowrap cursor-pointer disabled:opacity-50"
+            >
+              {isBatchUploading ? <Loader2 className="w-3.5 h-3.5 animate-spin" /> : <CloudUpload className="w-3.5 h-3.5" />}
+              <span>Upload All ({projectClips.length})</span>
             </button>
           )}
 
@@ -3400,12 +3625,12 @@ export const ShortsStudioView: React.FC<ShortsStudioViewProps> = ({
                                 type="button"
                                 disabled={isBusy || isPublishing}
                                 onClick={async () => {
-                                  const uploadCtrl = startRenderModal('youtube-publish', draft.title);
+                                  const uploadCtrl = startRenderModal('drive-to-youtube-direct', draft.title);
                                   pushRenderEvent({
                                     phase: 'preparing',
                                     phasePercent: 30,
-                                    stageLabel: `Downloading "${file.name}" from Google Drive…`,
-                                    detailText: 'Fetching rendered MP4 directly from your Google Drive.',
+                                    stageLabel: `Preparing "${file.name}" from Google Drive…`,
+                                    detailText: 'Streaming rendered MP4 directly from Drive to YouTube.',
                                   });
                                   setBusyDriveFileId(file.id);
                                   setIsPublishing(true);
@@ -3415,6 +3640,7 @@ export const ShortsStudioView: React.FC<ShortsStudioViewProps> = ({
                                       clip: draft,
                                       privacyStatus: publishPrivacy,
                                       stayInStudio: true,
+                                      signal: uploadCtrl.signal,
                                       onProgress: (s) => {
                                         setPublishProgress(s);
                                         setStatusMessage(s);
@@ -3432,12 +3658,15 @@ export const ShortsStudioView: React.FC<ShortsStudioViewProps> = ({
                                         stageLabel: 'Uploaded Drive MP4 to YouTube',
                                         detailText: `Video ID: ${res.youtubeVideoId}`,
                                         youtubeVideoId: res.mode === 'youtube' ? res.youtubeVideoId : undefined,
+                                        driveFileUrl: res.driveFileUrl || file.webViewLink,
+                                        driveFileName: res.driveFileName || file.name,
                                       });
                                     } else {
                                       uploadCtrl.abort();
                                       setRenderModalSnapshot(null);
                                     }
                                   } catch (err) {
+                                    if (err instanceof DOMException && err.name === 'AbortError') return;
                                     const msg = err instanceof Error ? err.message : 'Drive-to-YouTube upload failed.';
                                     failRenderModal(msg);
                                     setPublishError(msg);
@@ -3495,15 +3724,27 @@ export const ShortsStudioView: React.FC<ShortsStudioViewProps> = ({
                   </div>
 
                   {driveAccessToken ? (
-                    <div
-                      data-testid="auto-drive-pipeline-badge"
-                      className="flex items-center gap-2 px-3 py-2 rounded-lg bg-violet-950/35 border border-violet-700/45 text-[11px] text-violet-200"
-                    >
-                      <CloudUpload className="w-3.5 h-3.5 text-violet-400 shrink-0" />
-                      <span>
-                        Automated Drive → YouTube Pipeline Active: Renders 9:16 MP4 → Saves to Google Drive → Uploads from Drive to YouTube automatically.
-                      </span>
-                    </div>
+                    hasDirectMp4Source ? (
+                      <div
+                        data-testid="auto-drive-pipeline-badge"
+                        className="flex items-center gap-2 px-3 py-2 rounded-lg bg-violet-950/35 border border-violet-700/45 text-[11px] text-violet-200"
+                      >
+                        <CloudUpload className="w-3.5 h-3.5 text-violet-400 shrink-0" />
+                        <span>
+                          Automated Drive → YouTube Pipeline Active: Renders 9:16 MP4 → Saves to Google Drive → Uploads from Drive to YouTube automatically.
+                        </span>
+                      </div>
+                    ) : (
+                      <div
+                        data-testid="auto-drive-pipeline-awaiting-source"
+                        className="flex items-center gap-2 px-3 py-2 rounded-lg bg-amber-950/35 border border-amber-700/50 text-[11px] text-amber-200"
+                      >
+                        <AlertCircle className="w-3.5 h-3.5 text-amber-400 shrink-0" />
+                        <span>
+                          Google Drive connected. Attach a source MP4 above (or from Drive) to run the automated Render → Drive → YouTube pipeline.
+                        </span>
+                      </div>
+                    )
                   ) : (
                     <div className="flex flex-wrap items-center justify-between gap-2 px-3 py-2 rounded-lg bg-zinc-950 border border-zinc-800 text-[11px] text-zinc-300">
                       <span>

@@ -44,8 +44,13 @@ interface SchedulerViewProps {
   hasYouTubeToken: boolean;
   driveAccessToken?: string | null;
   driveRefreshNonce?: number;
-  projectSourceVideos?: Record<string, { url: string; fileName: string }>;
-  onAttachProjectSourceVideo?: (projectId: string, url: string, fileName: string) => void;
+  projectSourceVideos?: Record<string, { url: string; fileName: string; driveFileId?: string }>;
+  onAttachProjectSourceVideo?: (
+    projectId: string,
+    url: string,
+    fileName: string,
+    driveFileId?: string
+  ) => void;
   connectedChannelTitle?: string;
   onConnectYouTube: () => Promise<void>;
   onConnectDrive?: () => Promise<void>;
@@ -56,6 +61,8 @@ interface SchedulerViewProps {
       scheduledFor?: string;
       publishNow: boolean;
       sourceVideoUrl?: string | null;
+      driveSourceFileId?: string;
+      driveSourceFileName?: string;
       hasUploadedVideo?: boolean;
       autoSaveToDrive?: boolean;
       signal?: AbortSignal;
@@ -203,6 +210,7 @@ export const SchedulerView: React.FC<SchedulerViewProps> = ({
 
   const handleLocalMp4Pick = (e: React.ChangeEvent<HTMLInputElement>) => {
     const file = e.target.files?.[0];
+    e.target.value = '';
     if (!file || !selectedClip) return;
     const url = URL.createObjectURL(file);
     onAttachProjectSourceVideo?.(selectedClip.projectId, url, file.name);
@@ -234,7 +242,7 @@ export const SchedulerView: React.FC<SchedulerViewProps> = ({
     try {
       const blob = await downloadDriveFileBlobDirect(driveAccessToken, file.id);
       const url = URL.createObjectURL(blob);
-      onAttachProjectSourceVideo?.(selectedClip.projectId, url, file.name);
+      onAttachProjectSourceVideo?.(selectedClip.projectId, url, file.name, file.id);
       setShowDriveModal(false);
       setSubmitError(null);
     } catch (err) {
@@ -248,8 +256,20 @@ export const SchedulerView: React.FC<SchedulerViewProps> = ({
     const clip = selectedClip;
     if (!clip) return;
     lastPublishModeRef.current = publishNow;
-    const src = overrideSourceUrl || projectSourceVideos?.[clip.projectId]?.url || null;
+    const attachedEntry = projectSourceVideos?.[clip.projectId];
+    const src = overrideSourceUrl || attachedEntry?.url || null;
     if (hasYouTubeToken && !src) { setSubmitError(SOURCE_REQUIRED); return; }
+
+    let scheduledIso: string | undefined;
+    if (!publishNow) {
+      const parsedMs = Date.parse(scheduledFor);
+      if (!Number.isFinite(parsedMs)) {
+        setSubmitError('Select a valid publish date and time.');
+        return;
+      }
+      scheduledIso = new Date(parsedMs).toISOString();
+    }
+
     const ctrl = hasYouTubeToken ? startRenderModal(clip.title) : null;
     setIsSubmitting(true);
     setSubmitError(null);
@@ -263,9 +283,11 @@ export const SchedulerView: React.FC<SchedulerViewProps> = ({
     try {
       const res = (await onPublishOrSchedule(clip, {
         privacyStatus,
-        scheduledFor: publishNow ? undefined : new Date(scheduledFor).toISOString(),
+        scheduledFor: scheduledIso,
         publishNow,
         sourceVideoUrl: src,
+        driveSourceFileId: attachedEntry?.driveFileId,
+        driveSourceFileName: attachedEntry?.fileName,
         hasUploadedVideo: Boolean(src),
         autoSaveToDrive: Boolean(driveAccessToken),
         signal: ctrl?.signal,

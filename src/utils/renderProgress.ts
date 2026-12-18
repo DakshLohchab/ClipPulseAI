@@ -12,6 +12,7 @@ export type RenderWorkflowKind =
   | 'save-drive'
   | 'save-drive-upload'
   | 'auto-drive-youtube'
+  | 'drive-to-youtube-direct'
   | 'youtube-publish';
 
 export interface RenderProgressEvent {
@@ -24,6 +25,7 @@ export interface RenderProgressEvent {
   bytesUploaded?: number;
   bytesTotal?: number;
   engineLabel?: string;
+  resetMonotonic?: boolean;
 }
 
 export interface RenderProgressSnapshot {
@@ -80,7 +82,6 @@ const WORKFLOW_WEIGHTS: Record<
     rendering: [6, 68],
     encoding: [68, 84],
     'saving-drive': [84, 100],
-    uploading: [84, 100],
   },
   'auto-drive-youtube': {
     preparing: [0, 5],
@@ -96,6 +97,10 @@ const WORKFLOW_WEIGHTS: Record<
     'saving-drive': [62, 80],
     uploading: [80, 100],
   },
+  'drive-to-youtube-direct': {
+    preparing: [0, 15],
+    uploading: [15, 100],
+  },
   'youtube-publish': {
     preparing: [0, 5],
     rendering: [5, 58],
@@ -105,6 +110,21 @@ const WORKFLOW_WEIGHTS: Record<
 };
 
 export function getWorkflowPipelineSteps(workflow: RenderWorkflowKind): WorkflowPipelineStep[] {
+  if (workflow === 'drive-to-youtube-direct') {
+    return [
+      {
+        phase: 'preparing',
+        label: 'Prepare Drive File',
+        description: 'Verifying Drive MP4 stream and opening YouTube upload session',
+      },
+      {
+        phase: 'uploading',
+        label: 'Drive → YouTube Upload',
+        description: 'Streaming Drive MP4 directly into your YouTube channel',
+      },
+    ];
+  }
+
   const base: WorkflowPipelineStep[] = [
     {
       phase: 'preparing',
@@ -264,14 +284,20 @@ export function applyRenderProgressEvent(
   event: RenderProgressEvent,
   nowMs = Date.now()
 ): RenderProgressSnapshot {
-  const nextOverallRaw = mapPhaseToOverallPercent(prev.workflow, event.phase, event.phasePercent);
-  // Keep progress monotonic unless transitioning into an error
+  const safePhasePercent = Number.isFinite(event.phasePercent)
+    ? Math.max(0, Math.min(100, Math.round(event.phasePercent)))
+    : prev.phasePercent;
+
+  const nextOverallRaw = mapPhaseToOverallPercent(prev.workflow, event.phase, safePhasePercent);
+  // Keep progress monotonic unless transitioning into an error or resetting on Colab->browser fallback
   const overallPercent =
     event.phase === 'error'
       ? prev.overallPercent
       : event.phase === 'completed'
         ? 100
-        : Math.max(prev.overallPercent, nextOverallRaw);
+        : event.resetMonotonic
+          ? nextOverallRaw
+          : Math.max(prev.overallPercent, nextOverallRaw);
 
   const elapsedSeconds = Math.max(0, Math.round((nowMs - prev.startedAtMs) / 1000));
   const etaSeconds = estimateRemainingSeconds({
@@ -280,15 +306,17 @@ export function applyRenderProgressEvent(
     overallPercent,
     phase: event.phase,
     workflow: prev.workflow,
-    previousEtaSeconds: prev.etaSeconds,
+    previousEtaSeconds: event.resetMonotonic ? null : prev.etaSeconds,
     clipCurrentSec: event.clipCurrentSec ?? prev.clipCurrentSec,
     clipDurationSec: event.clipDurationSec ?? prev.clipDurationSec,
   });
 
+  const clearStaleBytes = event.phase === 'rendering' || event.phase === 'encoding';
+
   return {
     ...prev,
     phase: event.phase,
-    phasePercent: Math.max(0, Math.min(100, Math.round(event.phasePercent))),
+    phasePercent: safePhasePercent,
     overallPercent,
     stageLabel: event.stageLabel,
     detailText: event.detailText ?? prev.detailText,
@@ -296,8 +324,18 @@ export function applyRenderProgressEvent(
     etaSeconds,
     clipCurrentSec: event.clipCurrentSec ?? prev.clipCurrentSec,
     clipDurationSec: event.clipDurationSec ?? prev.clipDurationSec,
-    bytesUploaded: event.bytesUploaded ?? prev.bytesUploaded,
-    bytesTotal: event.bytesTotal ?? prev.bytesTotal,
+    bytesUploaded:
+      event.bytesUploaded !== undefined
+        ? event.bytesUploaded
+        : clearStaleBytes
+          ? undefined
+          : prev.bytesUploaded,
+    bytesTotal:
+      event.bytesTotal !== undefined
+        ? event.bytesTotal
+        : clearStaleBytes
+          ? undefined
+          : prev.bytesTotal,
     engineLabel: event.engineLabel ?? prev.engineLabel,
   };
 }

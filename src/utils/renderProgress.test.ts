@@ -122,4 +122,39 @@ test('applyRenderProgressEvent keeps overall progress monotonic and updates elap
     38000
   );
   assert.equal(step4.overallPercent > step3.overallPercent, true);
+
+  // resetMonotonic allows progress reset when switching from Colab back to browser renderer
+  const fallbackReset = applyRenderProgressEvent(
+    step4,
+    {
+      phase: 'preparing',
+      phasePercent: 10,
+      stageLabel: 'Switching to browser renderer…',
+      resetMonotonic: true,
+    },
+    39000
+  );
+  assert.equal(fallbackReset.overallPercent < step4.overallPercent, true);
+
+  // NaN phasePercent falls back to previous phasePercent rather than producing NaN
+  const nanSafe = applyRenderProgressEvent(
+    fallbackReset,
+    {
+      phase: 'rendering',
+      phasePercent: Number.NaN,
+      stageLabel: 'Rendering frames...',
+    },
+    40000
+  );
+  assert.equal(Number.isFinite(nanSafe.phasePercent), true);
+  assert.equal(nanSafe.bytesUploaded, undefined);
+  assert.equal(nanSafe.bytesTotal, undefined);
+
+  const directSteps = getWorkflowPipelineSteps('drive-to-youtube-direct');
+  assert.deepEqual(
+    directSteps.map((s) => s.phase),
+    ['preparing', 'uploading']
+  );
+  assert.equal(mapPhaseToOverallPercent('drive-to-youtube-direct', 'preparing', 100), 15);
+  assert.equal(mapPhaseToOverallPercent('drive-to-youtube-direct', 'uploading', 50), 58);
 });

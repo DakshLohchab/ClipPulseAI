@@ -156,6 +156,7 @@ service cloud.firestore {
         && data.privacyStatus in ['public', 'unlisted', 'private']
         && (!('scheduledFor' in data) || isValidString(data.scheduledFor, 0, 64))
         && (!('youtubeShortId' in data) || isValidString(data.youtubeShortId, 0, 64))
+        && (!('studioPrefs' in data) || (data.studioPrefs is map && data.studioPrefs.size() <= 24))
         && data.sandboxMode is bool
         && data.createdAt is timestamp
         && data.updatedAt is timestamp;
@@ -287,7 +288,7 @@ service cloud.firestore {
             'replayValue', 'aiReasoning', 'hookOverlay', 'captionStyle',
             'captionFontSize', 'captionYPosition', 'captions', 'editingCues',
             'status', 'privacyStatus', 'scheduledFor', 'youtubeShortId',
-            'sandboxMode', 'createdAt', 'updatedAt'
+            'studioPrefs', 'sandboxMode', 'createdAt', 'updatedAt'
           ])
           && incoming().createdAt == request.time
           && incoming().updatedAt == request.time
@@ -308,7 +309,7 @@ service cloud.firestore {
               'startFormatted', 'endFormatted', 'hookOverlay', 'captionStyle',
               'captionFontSize', 'captionYPosition', 'captions', 'editingCues',
               'status', 'privacyStatus', 'scheduledFor', 'youtubeShortId',
-              'sandboxMode', 'updatedAt'
+              'studioPrefs', 'sandboxMode', 'updatedAt'
             ])
           );
         allow delete: if isVerifiedUser()

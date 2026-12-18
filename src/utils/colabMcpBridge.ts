@@ -509,7 +509,7 @@ def detect_gpu_and_ffmpeg():
 def authenticate_google_account():
     email = ''
     drive_mounted = os.path.isdir('/content/drive/MyDrive')
-    oauth_token = None
+    creds = None
     try:
         from google.colab import auth as colab_auth  # type: ignore
         colab_auth.authenticate_user()
@@ -519,7 +519,6 @@ def authenticate_google_account():
             scopes=['https://www.googleapis.com/auth/drive.readonly']
         )
         creds.refresh(Request())
-        oauth_token = creds.token
         email = getattr(creds, 'signer_email', '') or 'Google Account Linked'
     except Exception as exc:
         print(f'[Info] Colab Google Drive direct auth optional/skipped: {exc}')
@@ -531,7 +530,22 @@ def authenticate_google_account():
             drive_mounted = os.path.isdir('/content/drive/MyDrive')
         except Exception:
             pass
-    return email, drive_mounted, oauth_token
+    return email, drive_mounted, creds
+
+
+def get_valid_drive_token(google_creds):
+    if not google_creds:
+        return None
+    if isinstance(google_creds, str):
+        return google_creds
+    try:
+        if not getattr(google_creds, 'valid', False) or getattr(google_creds, 'expired', False) or not getattr(google_creds, 'token', None):
+            from google.auth.transport.requests import Request  # type: ignore
+            google_creds.refresh(Request())
+        return getattr(google_creds, 'token', None)
+    except Exception as exc:
+        print(f'[Info] Colab Google Drive token refresh skipped ({exc})')
+        return getattr(google_creds, 'token', None)
 
 
 def post_json(url, payload, timeout=20):
@@ -565,9 +579,10 @@ def mcp_call(method, params=None, rpc_id=1):
     return res.get('result', {})
 
 
-def download_source_media(job_id, spec, work_dir, google_oauth_token=None):
+def download_source_media(job_id, spec, work_dir, google_creds=None):
     dst_path = os.path.join(work_dir, 'source_input.mp4')
     drive_file_id = spec.get('driveSourceFileId')
+    google_oauth_token = get_valid_drive_token(google_creds)
 
     if drive_file_id and google_oauth_token:
         print(f'Pulling source directly from Google Drive file {drive_file_id}...')
@@ -636,12 +651,10 @@ def write_srt_file(captions, work_dir):
     srt_path = os.path.join(work_dir, 'captions.srt')
 
     def fmt_ts(sec):
-        s = max(0.0, float(sec))
-        ms = int(round((s - int(s)) * 1000))
-        total_s = int(s)
-        h = total_s // 3600
-        m = (total_s % 3600) // 60
-        sec_part = total_s % 60
+        total_ms = int(round(max(0.0, float(sec)) * 1000))
+        total_s, ms = divmod(total_ms, 1000)
+        m, sec_part = divmod(total_s, 60)
+        h, m = divmod(m, 60)
         return f'{h:02d}:{m:02d}:{sec_part:02d},{ms:03d}'
 
     lines = []
@@ -707,10 +720,10 @@ def build_video_filter(spec, srt_path):
         )
     else:
         # Dynamic 9:16 Speaker Spotlight Crop & Fill (1080x1920)
-        crop_w = f'min(iw\\,trunc((ih*9/16)/{zoom:.3f}/2)*2)'
+        crop_w = f'min(iw,trunc((ih*9/16)/{zoom:.3f}/2)*2)'
         crop_h = f'trunc(ih/{zoom:.3f}/2)*2'
-        crop_x = f"clip((iw-{crop_w})*({focal_x_expr})\\,0\\,iw-{crop_w})"
-        crop_y = f"clip((ih-{crop_h})*{focal_y:.4f}\\,0\\,ih-{crop_h})"
+        crop_x = f"clip((iw-{crop_w})*({focal_x_expr}),0,iw-{crop_w})"
+        crop_y = f"clip((ih-{crop_h})*{focal_y:.4f},0,ih-{crop_h})"
         graph = f"[0:v]{pre_trim},crop=w='{crop_w}':h='{crop_h}':x='{crop_x}':y='{crop_y}',scale=1080:1920:flags=lanczos,{eq_filter}"
 
     if srt_path:
@@ -743,7 +756,7 @@ def upload_rendered_mp4(job_id, mp4_path, encoder_used, gpu_name):
         return json.loads(resp.read().decode('utf-8') or '{}')
 
 
-def run_render_job(job, hardware, google_oauth_token):
+def run_render_job(job, hardware, google_creds):
     job_id = job['jobId']
     spec = job['spec']
     gpu_name = hardware['gpuName']
@@ -769,7 +782,7 @@ def run_render_job(job, hardware, google_oauth_token):
 
     with tempfile.TemporaryDirectory(prefix=f'clippulse_{job_id}_') as work_dir:
         report('rendering', 10, f'Downloading footage on {gpu_name}…', 'Fetching raw clip stream for GPU pipeline')
-        src_path = download_source_media(job_id, spec, work_dir, google_oauth_token)
+        src_path = download_source_media(job_id, spec, work_dir, google_creds)
 
         duration = max(2.0, float(spec.get('durationSec', 20.0)))
         start_time = max(0.0, float(spec.get('startTime', 0.0)))
@@ -850,7 +863,7 @@ def run_render_job(job, hardware, google_oauth_token):
 
 def main():
     hw = detect_gpu_and_ffmpeg()
-    email, drive_mounted, google_oauth_token = authenticate_google_account()
+    email, drive_mounted, google_creds = authenticate_google_account()
     print('=== ClipPulse AI · Google Colab GPU MCP Bridge ===')
     print(f"GPU: {hw['gpuName']} ({hw['vramTotalGb']} GB VRAM) | NVENC: {hw['nvencAvailable']} | Drive Mounted: {drive_mounted}")
 
@@ -902,7 +915,7 @@ def main():
                     active_job['id'] = job['jobId']
                     print(f"Claimed GPU render job {job['jobId']} ({job['spec'].get('clipTitle')})")
                     try:
-                        run_render_job(job, hw, google_oauth_token)
+                        run_render_job(job, hw, google_creds)
                     except Exception as job_err:
                         print(f"[Job Error] {job_err}")
                         try:

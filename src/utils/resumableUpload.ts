@@ -1,5 +1,20 @@
 // Keep a single session in memory. A lost final response must never start another videos.insert.
-export const CHUNK_BYTES = 4 * 1024 * 1024;
+export const CHUNK_BYTES = 1024 * 1024;
+
+export function parseRetryAfterSeconds(headerValue: string | null | undefined, nowMs = Date.now()): number {
+  const raw = String(headerValue || '').trim();
+  if (!raw) return 0;
+  if (/^\d+(?:\.\d+)?$/.test(raw)) {
+    const secs = Number(raw);
+    return Number.isFinite(secs) ? Math.max(0, Math.min(60, secs)) : 0;
+  }
+  const dateMs = Date.parse(raw);
+  if (Number.isFinite(dateMs)) {
+    const deltaSecs = Math.ceil((dateMs - nowMs) / 1000);
+    return Math.max(0, Math.min(60, deltaSecs));
+  }
+  return 0;
+}
 
 export function validUploadRange(range: string, length: number): boolean {
   const match = /^bytes (?:(\d+)-(\d+)|\*)\/(\d+)$/.exec(range);
@@ -29,7 +44,8 @@ export async function resumeVideoUpload(
     if (++attempts > 4) {
       throw new Error('Could not confirm upload progress. Check YouTube Studio before retrying to avoid duplicates.');
     }
-    await wait(Math.max(1000 * 2 ** (attempts - 1), seconds * 1000));
+    const clampedSec = Math.max(0, Math.min(60, Number.isFinite(seconds) ? seconds : 0));
+    await wait(Math.max(1000 * 2 ** (attempts - 1), clampedSec * 1000));
     probe = true;
   };
   while (offset < video.size) {
@@ -41,12 +57,15 @@ export async function resumeVideoUpload(
     try {
       response = await send(range, probe ? new Blob() : video.slice(offset, end));
       data = await response.json().catch(() => ({}));
-    } catch {
+    } catch (err) {
+      if ((err instanceof DOMException && err.name === 'AbortError') || (err instanceof Error && err.name === 'AbortError')) {
+        throw err;
+      }
       await retry();
       continue;
     }
     if ([408, 429, 500, 502, 503, 504].includes(response.status)) {
-      await retry(Number(response.headers.get('Retry-After')) || 0);
+      await retry(parseRetryAfterSeconds(response.headers.get('Retry-After')));
       continue;
     }
     if (!response.ok) {
